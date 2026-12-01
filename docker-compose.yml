@@ -39,11 +39,11 @@ services:
       - cams-cache:/data
     # Memory cap — hard ceiling on the container's RSS so a pull
     # spike can never starve other services on the same host (evolu-
-    # relay / context-gateway co-tenancy). Steady state stays around
-    # The loader normalizes every global field to float32 and disables
-    # xarray's decoded-array cache. 2 GiB preserves enough transient headroom
-    # to refresh a five-day global grid while still containing a runaway on a
-    # 4 GiB host. Steady state is substantially lower.
+    # relay / context-gateway co-tenancy). The loader normalizes every
+    # global field to float32 and disables xarray's decoded-array cache.
+    # 2 GiB preserves enough transient headroom to refresh a five-day
+    # global grid while still containing a runaway on a 4 GiB host.
+    # Steady state is substantially lower.
     mem_limit: 2g
     mem_reservation: 768m
     init: true

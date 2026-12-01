@@ -82,6 +82,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="getbased-uvdata", version=__version__, lifespan=lifespan)
 
+_SECURITY_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
 # CORS — locked to the production app domain. Local dev (e.g. the
 # Lab Charts dev server on localhost:8000) needs ALLOWED_ORIGINS set
 # explicitly to add its origin; we don't bake it into the default
@@ -107,12 +113,6 @@ for raw in os.environ.get("ALLOWED_ORIGINS", "").split(","):
         )
         continue
     _extra.append(o)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_DEFAULT_ORIGINS + _extra,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["authorization", "content-type"],
-)
 
 # Per-source request limiting lives in the application instead of relying on a
 # non-standard Caddy module. A dedicated proxy-overwritten header is accepted
@@ -160,6 +160,8 @@ def _request_ip(request: Request) -> str:
         peer_ip = ipaddress.ip_address(peer.strip())
     except ValueError:
         return "unknown"
+    if isinstance(peer_ip, ipaddress.IPv6Address) and peer_ip.ipv4_mapped is not None:
+        peer_ip = peer_ip.ipv4_mapped
 
     trusted_peer = any(peer_ip in network for network in _TRUSTED_PROXY_NETWORKS)
     if not (_CLIENT_IP_HEADER and trusted_peer):
@@ -173,37 +175,76 @@ def _request_ip(request: Request) -> str:
         return peer_ip.compressed
 
 
+def _record_uv_metrics(status_code: int, duration_sec: float) -> None:
+    _metrics["uv_requests_total"] += 1
+    if 200 <= status_code < 300:
+        _metrics["uv_requests_2xx"] += 1
+    elif 400 <= status_code < 500:
+        _metrics["uv_requests_4xx"] += 1
+    elif status_code >= 500:
+        _metrics["uv_requests_5xx"] += 1
+    _metrics["uv_request_duration_sum_sec"] += duration_sec
+
+
 @app.middleware("http")
 async def security_and_rate_limit(request: Request, call_next):
-    protected = request.url.path in ("/uv", "/v1/uv", "/spectrum", "/metrics")
+    started = _time.monotonic()
+    is_uv_route = request.url.path in ("/uv", "/v1/uv") and request.method != "OPTIONS"
+    protected = (
+        request.url.path in ("/uv", "/v1/uv", "/spectrum", "/metrics")
+        and request.method != "OPTIONS"
+    )
     if protected:
+        if request.url.path == "/v1/uv" and required_bearer() is None:
+            response = JSONResponse(
+                status_code=503,
+                content={"detail": "Private route requires a configured bearer"},
+                headers=dict(_SECURITY_HEADERS),
+            )
+            if is_uv_route:
+                _record_uv_metrics(response.status_code, _time.monotonic() - started)
+            return response
         # Authenticate before consuming a source bucket. Otherwise an
         # unauthenticated caller sharing an address with a legitimate client
         # could exhaust that client's allowance without knowing the bearer.
         try:
             check_bearer(request)
         except HTTPException as exc:
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=exc.status_code,
                 content={"detail": exc.detail},
-                headers={
-                    "Cache-Control": "no-store",
-                    "X-Content-Type-Options": "nosniff",
-                    "Referrer-Policy": "no-referrer",
-                },
+                headers=dict(_SECURITY_HEADERS),
             )
+            if is_uv_route:
+                _record_uv_metrics(response.status_code, _time.monotonic() - started)
+            return response
         if not _rate_limit_check(_request_ip(request)):
             _metrics["rate_limited_total"] += 1
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=429,
                 content={"detail": "rate_limited"},
-                headers={"Retry-After": "60", "Cache-Control": "no-store"},
+                headers={"Retry-After": "60", **_SECURITY_HEADERS},
             )
+            if is_uv_route:
+                _record_uv_metrics(response.status_code, _time.monotonic() - started)
+            return response
     response = await call_next(request)
-    response.headers.setdefault("Cache-Control", "no-store")
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if is_uv_route:
+        _record_uv_metrics(response.status_code, _time.monotonic() - started)
+    for header_name, header_value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(header_name, header_value)
     return response
+
+
+# Register CORSMiddleware AFTER security_and_rate_limit so CORS is the outer
+# middleware: browser OPTIONS preflights (which never carry Authorization) are
+# answered cleanly by CORSMiddleware, and 401/429 responses retain CORS headers.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_DEFAULT_ORIGINS + _extra,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["authorization", "content-type"],
+)
 
 
 _PRIVATE_UV_MAX_BODY_BYTES = 2048
@@ -244,6 +285,8 @@ async def root() -> dict:
         "endpoints": {
             "POST /v1/uv": "privacy-rounded CAMS-only lookup for trusted relays",
             "GET /uv?latitude=&longitude=&time=": "per-coord CAMS atmosphere snapshot, Open-Meteo-shaped",
+            "GET /spectrum?latitude=&longitude=&time=": "server-side Bird-Riordan spectral reconstruction fed by CAMS",
+            "GET /metrics": "Prometheus metrics exposition (bearer-gated)",
             "GET /healthz": "liveness + grid metadata",
         },
     }
@@ -254,7 +297,7 @@ async def uv(
     request: Request,
     latitude: float = Query(..., ge=-90, le=90),
     longitude: float = Query(..., ge=-180, le=180),
-    time: str | None = Query(None, description="ISO-8601 instant; defaults to now."),
+    time: str | None = Query(None, max_length=40, description="ISO-8601 instant; defaults to now."),
 ):
     """Per-coord/per-hour CAMS atmosphere snapshot, optionally merged
     with Open-Meteo. Response shape mirrors Open-Meteo's hourly
@@ -342,9 +385,6 @@ async def _serve_uv(
             detail=detail,
         )
 
-    started = _time.monotonic()
-    _metrics["uv_requests_total"] += 1
-
     when_iso = time_value or _now_iso_utc()
     when_epoch = _iso_to_epoch(when_iso)
     cams_lookup = snap.lookup(latitude, longitude, when_epoch)
@@ -357,9 +397,8 @@ async def _serve_uv(
         # fall through to a per-call client so they keep working.
         shared_client = getattr(request.app.state, "openmeteo_client", None)
         om = await fetch_openmeteo(latitude, longitude, when_iso=when_iso, client=shared_client)
-        # `om` carries `forecast` and/or `airQuality`; record a failure
-        # only when BOTH legs missed — the partial-success case still
-        # produces a valid merged response.
+        # Record a failure when the forecast leg is unavailable — without
+        # `forecast`, build_response degrades to the CAMS-only envelope.
         if not om or "forecast" not in om:
             _metrics["openmeteo_merge_failures_total"] += 1
 
@@ -385,8 +424,6 @@ async def _serve_uv(
         headers["X-Cams-Stale"] = "1"
     if privacy_rounded:
         headers["X-Coordinate-Precision"] = "0.1"
-    _metrics["uv_requests_2xx"] += 1
-    _metrics["uv_request_duration_sum_sec"] += _time.monotonic() - started
     return JSONResponse(content=body, headers=headers)
 
 
@@ -408,6 +445,13 @@ def _finite_coordinate(value: object, *, minimum: float, maximum: float, name: s
     return numeric
 
 
+def _finite_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
+
+
 def _privacy_round(value: float) -> float:
     rounded = math.floor(value * 10 + 0.5) / 10
     return 0.0 if rounded == 0 else rounded
@@ -418,7 +462,7 @@ async def spectrum(
     request: Request,
     latitude: float = Query(..., ge=-90, le=90),
     longitude: float = Query(..., ge=-180, le=180),
-    time: str | None = Query(None, description="ISO-8601 instant; defaults to now."),
+    time: str | None = Query(None, max_length=40, description="ISO-8601 instant; defaults to now."),
     altitude_m: float = Query(0.0, ge=0, le=9000),
     cloud_cover: float = Query(0.0, ge=0, le=1),
 ):
@@ -448,37 +492,43 @@ async def spectrum(
             status_code=422,
             detail="Requested time is outside the available CAMS snapshot; refusing to reconstruct a spectrum from a boundary timestep.",
         )
+    ozone_du = _finite_number(cams_lookup.get("ozoneDU"))
+    aod = _finite_number(cams_lookup.get("aod"))
     zenith = solar_zenith_angle(when_epoch, latitude, longitude)
     spec = reconstruct_spectrum(
         zenith_deg=zenith,
-        ozone_du=cams_lookup.get("ozoneDU") or 300.0,
+        ozone_du=ozone_du if ozone_du is not None else 300.0,
         altitude_m=altitude_m,
         cloud_cover=cloud_cover,
-        aod=cams_lookup.get("aod"),
+        aod=aod,
     )
     uvi = uvi_from_spectrum(spec)
-    return {
-        "latitude": latitude,
-        "longitude": longitude,
-        "time": when_iso,
-        "zenithDeg": zenith,
-        "uvIndex": uvi,
-        "wavelengths": spec.wavelengths,
-        "irradiance": spec.irradiance,
-        "atmosphere": {
-            "ozoneDU": cams_lookup.get("ozoneDU"),
-            "aod": cams_lookup.get("aod"),
-            "cloudCover": cloud_cover,
-            "altitudeM": altitude_m,
+    headers = {"X-Cams-Stale": "1"} if cache.is_stale else {}
+    return JSONResponse(
+        content={
+            "latitude": latitude,
+            "longitude": longitude,
+            "time": when_iso,
+            "zenithDeg": zenith,
+            "uvIndex": uvi,
+            "wavelengths": spec.wavelengths,
+            "irradiance": spec.irradiance,
+            "atmosphere": {
+                "ozoneDU": ozone_du,
+                "aod": aod,
+                "cloudCover": cloud_cover,
+                "altitudeM": altitude_m,
+            },
+            "_camsMeta": {
+                "pulledAt": snap.pulled_at,
+                "validFrom": snap.valid_from,
+                "validTo": snap.valid_to,
+                "ageSec": _time.time() - snap.pulled_at,
+                "source": "cams-bird-riordan",
+            },
         },
-        "_camsMeta": {
-            "pulledAt": snap.pulled_at,
-            "validFrom": snap.valid_from,
-            "validTo": snap.valid_to,
-            "ageSec": _time.time() - snap.pulled_at,
-            "source": "cams-bird-riordan",
-        },
-    }
+        headers=headers,
+    )
 
 
 @app.get("/metrics")
@@ -518,11 +568,18 @@ async def metrics(request: Request) -> Response:
     lines.append(f"getbased_uvdata_pull_successes_total {getattr(cache, 'pull_successes', 0)}")
     lines.append("# TYPE getbased_uvdata_pull_failures_total counter")
     lines.append(f"getbased_uvdata_pull_failures_total {getattr(cache, 'pull_failures', 0)}")
-    # Surface last error as a 0-value gauge with a label so Prometheus
+    # Surface last error as a 1-value gauge with a label so Prometheus
     # rules can alert on transitions. Redacted in cams.py before it
-    # reaches us, but quote-escape defensively.
+    # reaches us; truncate BEFORE escaping so escape sequences are never
+    # split, and escape newlines per Prometheus text exposition 0.0.4.
     if cache.last_error:
-        sanitized = cache.last_error.replace("\\", "\\\\").replace('"', '\\"')[:200]
+        sanitized = (
+            cache.last_error[:200]
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "")
+            .replace("\n", "\\n")
+        )
         lines.append("# TYPE getbased_uvdata_last_error gauge")
         lines.append(f'getbased_uvdata_last_error{{message="{sanitized}"}} 1')
     return Response(content="\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
@@ -540,13 +597,12 @@ def _iso_to_epoch(iso: str) -> float:
     hides bugs and skews metrics counters."""
     import datetime as dt
 
-    s = iso.replace("Z", "+00:00")
     try:
-        d = dt.datetime.fromisoformat(s)
+        d = dt.datetime.fromisoformat(iso)
     except (ValueError, TypeError) as e:
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid ISO-8601 time {iso!r}: {e}",
+            detail="Invalid ISO-8601 time",
         ) from e
     if d.tzinfo is None:
         d = d.replace(tzinfo=dt.UTC)
