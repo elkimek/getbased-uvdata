@@ -319,12 +319,17 @@ class CamsCache:
     # slow, while ensuring a permanently wedged socket cannot freeze refreshes
     # for the lifetime of the process.
     _MAX_PULL_TASK_TIMEOUTS = 2
+    # Hard cap on total live pull threads (active + abandoned) so repeated
+    # stalls cannot exhaust disk, RAM, or threadpool workers.
+    _MAX_IN_FLIGHT_PULLS = 2
 
     def __init__(self, cache_dir: str | None = None) -> None:
         self._snapshot: GridSnapshot | None = None
         self._lock = asyncio.Lock()
         self._pull_task: asyncio.Task[GridSnapshot] | None = None
         self._pull_task_timeouts: int = 0
+        self._in_flight_lock = threading.Lock()
+        self._in_flight_threads: int = 0
         self._last_error: str | None = None
         self._last_pull_attempt: float = 0.0
         # Lifetime counters surfaced on /metrics so monitors can alert
@@ -368,9 +373,22 @@ class CamsCache:
                 # attempt timed out so retries never stack concurrent pulls.
                 timeout = float(os.environ.get("CAMS_PULL_TIMEOUT_SEC", "600"))
                 if self._pull_task is None:
-                    self._pull_task = asyncio.create_task(
-                        asyncio.to_thread(_pull_cams_blocking, self._cache_dir)
-                    )
+                    with self._in_flight_lock:
+                        if self._in_flight_threads >= self._MAX_IN_FLIGHT_PULLS:
+                            raise RuntimeError(
+                                f"Refusing to start CAMS pull: {self._in_flight_threads} "
+                                "pull threads are still running"
+                            )
+                        self._in_flight_threads += 1
+
+                    def _run_pull() -> GridSnapshot:
+                        try:
+                            return _pull_cams_blocking(self._cache_dir)
+                        finally:
+                            with self._in_flight_lock:
+                                self._in_flight_threads -= 1
+
+                    self._pull_task = asyncio.create_task(asyncio.to_thread(_run_pull))
                     self._pull_task_timeouts = 0
                 try:
                     snap = await asyncio.wait_for(asyncio.shield(self._pull_task), timeout=timeout)
@@ -378,7 +396,7 @@ class CamsCache:
                     self._pull_task_timeouts += 1
                     if self._pull_task_timeouts >= self._MAX_PULL_TASK_TIMEOUTS:
                         # Abandon a persistently wedged pull so the next retry
-                        # spawns a fresh pull instead of hanging forever.
+                        # spawns a fresh pull (up to _MAX_IN_FLIGHT_PULLS total).
                         abandoned = self._pull_task
                         self._pull_task = None
                         self._pull_task_timeouts = 0
@@ -578,7 +596,7 @@ def _pull_cams_blocking(cache_dir: str | None = None) -> GridSnapshot:
     except ValueError as e:
         raise RuntimeError(f"CAMS_BBOX must be 'N,W,S,E' degrees; got {bbox!r}") from e
 
-    client = cdsapi.Client(url=api_url, key=api_key, quiet=True, verify=True)
+    client = cdsapi.Client(url=api_url, key=api_key, quiet=True, verify=True, timeout=60)
 
     # Forecast leadtime hours: 0..N where N = CAMS_FORECAST_HORIZON_HOURS
     # (default 120, max 120 — CAMS daily 00:00 cycle). Hourly through

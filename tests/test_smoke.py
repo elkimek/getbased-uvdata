@@ -1761,6 +1761,40 @@ class TestAuditHardening:
         finally:
             release_wedged.set()
 
+    @pytest.mark.asyncio
+    async def test_refresh_caps_total_in_flight_pull_threads(self, monkeypatch):
+        import threading
+
+        from getbased_uvdata import cams as cams_mod
+
+        release = threading.Event()
+        calls: list[int] = []
+
+        def always_wedged(cache_dir=None):
+            calls.append(1)
+            release.wait(timeout=5.0)
+            return _fake_snapshot()
+
+        monkeypatch.setattr(cams_mod, "_pull_cams_blocking", always_wedged)
+        monkeypatch.setenv("CAMS_PULL_TIMEOUT_SEC", "0.05")
+        cache = CamsCache(cache_dir=None)
+
+        try:
+            # Exhaust attempt 1 (2 timeouts -> abandoned, thread 1 still running).
+            assert not await cache.refresh()
+            assert not await cache.refresh()
+            # Exhaust attempt 2 (2 timeouts -> abandoned, thread 2 still running).
+            assert not await cache.refresh()
+            assert not await cache.refresh()
+            assert len(calls) == 2
+
+            # Attempt 3 must be refused while both worker threads are still alive.
+            assert not await cache.refresh()
+            assert len(calls) == 2
+            assert "still running" in (cache.last_error or "")
+        finally:
+            release.set()
+
     def test_boundary_overflow_iso_time_returns_400_and_unhandled_500_is_counted(
         self, client_with_cache, monkeypatch
     ):
