@@ -1697,11 +1697,10 @@ class TestAuditHardening:
         from getbased_uvdata import cams as cams_mod
 
         release = threading.Event()
-        calls = 0
+        calls: list[int] = []
 
         def slow_pull(cache_dir=None):
-            nonlocal calls
-            calls += 1
+            calls.append(1)
             release.wait(timeout=5.0)
             return _fake_snapshot()
 
@@ -1712,7 +1711,7 @@ class TestAuditHardening:
         # First refresh times out while thread is still blocked.
         ok1 = await cache.refresh()
         assert not ok1
-        assert calls == 1
+        assert len(calls) == 1
         assert cache._pull_task is not None
 
         # Unblock the in-flight pull, then retry refresh: must reuse the same task.
@@ -1720,6 +1719,44 @@ class TestAuditHardening:
         monkeypatch.setenv("CAMS_PULL_TIMEOUT_SEC", "5")
         ok2 = await cache.refresh()
         assert ok2
-        assert calls == 1, "timed-out pull must be reused rather than spawning a duplicate thread"
+        assert len(calls) == 1, (
+            "timed-out pull must be reused rather than spawning a duplicate thread"
+        )
         assert cache.snapshot is not None
         assert cache._pull_task is None
+
+    @pytest.mark.asyncio
+    async def test_refresh_abandons_persistently_wedged_pull_after_max_timeouts(self, monkeypatch):
+        import threading
+
+        from getbased_uvdata import cams as cams_mod
+
+        release_wedged = threading.Event()
+        calls: list[int] = []
+
+        def wedged_then_fast(cache_dir=None):
+            attempt = len(calls) + 1
+            calls.append(attempt)
+            if attempt == 1:
+                release_wedged.wait(timeout=5.0)
+            return _fake_snapshot()
+
+        monkeypatch.setattr(cams_mod, "_pull_cams_blocking", wedged_then_fast)
+        monkeypatch.setenv("CAMS_PULL_TIMEOUT_SEC", "0.05")
+        cache = CamsCache(cache_dir=None)
+
+        try:
+            # First timeout reuses the task; second consecutive timeout abandons it.
+            assert not await cache.refresh()
+            assert cache._pull_task is not None
+            assert not await cache.refresh()
+            assert cache._pull_task is None
+            assert len(calls) == 1
+
+            # Next refresh spawns a fresh pull and recovers even while attempt 1 stays blocked.
+            monkeypatch.setenv("CAMS_PULL_TIMEOUT_SEC", "5")
+            assert await cache.refresh()
+            assert len(calls) == 2
+            assert cache.snapshot is not None
+        finally:
+            release_wedged.set()

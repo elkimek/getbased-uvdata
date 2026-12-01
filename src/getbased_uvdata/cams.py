@@ -286,6 +286,19 @@ class GridSnapshot:
         return int(np.argmin(np.abs(self.lons - lon)))
 
 
+def _consume_abandoned_pull(task: asyncio.Task[GridSnapshot]) -> None:
+    """Retrieve any exception on an abandoned pull task so asyncio does not
+    emit an unhandled-task-exception warning if the thread fails later."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.debug(
+            "Abandoned CAMS pull eventually failed: %s",
+            _redact_secrets(f"{type(exc).__name__}: {exc}"),
+        )
+
+
 class CamsCache:
     """Holds the latest grid snapshot, refreshed on a background task.
 
@@ -301,11 +314,17 @@ class CamsCache:
     """
 
     SNAPSHOT_FILENAME = "cams-snapshot.npz"
+    # Reuse a timed-out pull task up to this many consecutive timeouts before
+    # abandoning it. Prevents overlapping 500 MB downloads when CDS is merely
+    # slow, while ensuring a permanently wedged socket cannot freeze refreshes
+    # for the lifetime of the process.
+    _MAX_PULL_TASK_TIMEOUTS = 2
 
     def __init__(self, cache_dir: str | None = None) -> None:
         self._snapshot: GridSnapshot | None = None
         self._lock = asyncio.Lock()
         self._pull_task: asyncio.Task[GridSnapshot] | None = None
+        self._pull_task_timeouts: int = 0
         self._last_error: str | None = None
         self._last_pull_attempt: float = 0.0
         # Lifetime counters surfaced on /metrics so monitors can alert
@@ -352,11 +371,22 @@ class CamsCache:
                     self._pull_task = asyncio.create_task(
                         asyncio.to_thread(_pull_cams_blocking, self._cache_dir)
                     )
-                # On TimeoutError the outer handler keeps an unfinished
-                # `_pull_task` attached so the next retry collects it instead
-                # of spawning a duplicate concurrent pull.
-                snap = await asyncio.wait_for(asyncio.shield(self._pull_task), timeout=timeout)
+                    self._pull_task_timeouts = 0
+                try:
+                    snap = await asyncio.wait_for(asyncio.shield(self._pull_task), timeout=timeout)
+                except TimeoutError:
+                    self._pull_task_timeouts += 1
+                    if self._pull_task_timeouts >= self._MAX_PULL_TASK_TIMEOUTS:
+                        # Abandon a persistently wedged pull so the next retry
+                        # spawns a fresh pull instead of hanging forever.
+                        abandoned = self._pull_task
+                        self._pull_task = None
+                        self._pull_task_timeouts = 0
+                        abandoned.add_done_callback(_consume_abandoned_pull)
+                        abandoned.cancel()
+                    raise
                 self._pull_task = None
+                self._pull_task_timeouts = 0
                 self._snapshot = snap
                 self._last_error = None
                 self.pull_successes += 1
@@ -375,6 +405,7 @@ class CamsCache:
             except Exception as e:  # noqa: BLE001 — we WANT to keep serving stale on failure
                 if self._pull_task is not None and self._pull_task.done():
                     self._pull_task = None
+                    self._pull_task_timeouts = 0
                 # Redact secrets BEFORE storing or logging — cdsapi
                 # exception messages can contain a credential-bearing URL.
                 # cdsapi-style errors have a documented history of
