@@ -47,6 +47,9 @@ class _ASGIClient:
     def post(self, path: str, **kwargs):
         return self.request("POST", path, **kwargs)
 
+    def options(self, path: str, **kwargs):
+        return self.request("OPTIONS", path, **kwargs)
+
     def close(self):
         return None
 
@@ -1160,3 +1163,668 @@ class TestOpenMeteoLastGoodFallback:
                 "that overrides the shared client's Timeout(5.0, connect=3.0) and "
                 "collapses connect back to 5s"
             )
+
+
+class TestAuditHardening:
+    """Regression suite locking down every finding from the end-to-end audit."""
+
+    @pytest.fixture
+    def client_with_cache(self, monkeypatch):
+        monkeypatch.setenv("CAMS_CACHE_DIR", "")
+        from getbased_uvdata import server as server_mod
+
+        server_mod._RATE_BUCKETS.clear()
+        client = _ASGIClient(server_mod.app)
+        server_mod.app.state.cams = type(
+            "FakeCache",
+            (),
+            {
+                "snapshot": _fake_snapshot(),
+                "is_stale": False,
+                "last_error": None,
+            },
+        )()
+        yield client
+        server_mod._RATE_BUCKETS.clear()
+        client.close()
+
+    def test_cors_preflight_options_succeeds_when_bearer_configured(
+        self, client_with_cache, monkeypatch
+    ):
+        from getbased_uvdata import server as server_mod
+
+        monkeypatch.setenv("GETBASED_UVDATA_BEARER", "cors-secret")
+        r = client_with_cache.options(
+            "/uv",
+            headers={
+                "Origin": "https://app.getbased.health",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization",
+            },
+        )
+        assert r.status_code == 200
+        assert r.headers.get("access-control-allow-origin") == "https://app.getbased.health"
+        assert not server_mod._RATE_BUCKETS
+
+    def test_401_and_429_retain_cors_and_security_headers(self, client_with_cache, monkeypatch):
+        from getbased_uvdata import server as server_mod
+
+        monkeypatch.setenv("GETBASED_UVDATA_BEARER", "cors-secret")
+        monkeypatch.setenv("MERGE_OPENMETEO", "0")
+
+        r401 = client_with_cache.get(
+            "/uv?latitude=10&longitude=0",
+            headers={"Origin": "https://app.getbased.health"},
+        )
+        assert r401.status_code == 401
+        assert r401.headers.get("access-control-allow-origin") == "https://app.getbased.health"
+        assert r401.headers.get("x-content-type-options") == "nosniff"
+        assert r401.headers.get("referrer-policy") == "no-referrer"
+
+        monkeypatch.setattr(server_mod, "_RATE_LIMIT_PER_MINUTE", 1)
+        auth_headers = {
+            "Origin": "https://app.getbased.health",
+            "Authorization": "Bearer cors-secret",
+        }
+        assert (
+            client_with_cache.get("/uv?latitude=10&longitude=0", headers=auth_headers).status_code
+            == 200
+        )
+        r429 = client_with_cache.get("/uv?latitude=10&longitude=0", headers=auth_headers)
+        assert r429.status_code == 429
+        assert r429.headers.get("retry-after") == "60"
+        assert r429.headers.get("access-control-allow-origin") == "https://app.getbased.health"
+        assert r429.headers.get("x-content-type-options") == "nosniff"
+        assert r429.headers.get("referrer-policy") == "no-referrer"
+        assert r429.headers.get("cache-control") == "no-store"
+
+    def test_open_mode_private_uv_does_not_consume_rate_bucket(
+        self, client_with_cache, monkeypatch
+    ):
+        from getbased_uvdata import server as server_mod
+
+        monkeypatch.delenv("GETBASED_UVDATA_BEARER", raising=False)
+        r = client_with_cache.post("/v1/uv", json={"latitude": 5, "longitude": 5})
+        assert r.status_code == 503
+        assert not server_mod._RATE_BUCKETS
+
+    def test_non_ascii_bearer_returns_401_not_type_error(self, monkeypatch):
+        from fastapi import HTTPException
+
+        from getbased_uvdata.auth import check_bearer
+
+        monkeypatch.setenv("GETBASED_UVDATA_BEARER", "ascii-secret")
+        req = type("Req", (), {"headers": {"authorization": "Bearer caf\xe9"}})()
+        with pytest.raises(HTTPException) as exc_info:
+            check_bearer(req)
+        assert exc_info.value.status_code == 401
+
+    def test_ipv4_mapped_ipv6_proxy_peer_matches_ipv4_cidr(self, monkeypatch):
+        from getbased_uvdata import server as server_mod
+
+        monkeypatch.setattr(server_mod, "_CLIENT_IP_HEADER", "x-getbased-client-ip")
+        monkeypatch.setattr(
+            server_mod,
+            "_TRUSTED_PROXY_NETWORKS",
+            (server_mod.ipaddress.ip_network("172.16.0.0/12"),),
+        )
+        req = type(
+            "Req",
+            (),
+            {
+                "client": type("Client", (), {"host": "::ffff:172.18.0.1"})(),
+                "headers": {"x-getbased-client-ip": "203.0.113.42"},
+            },
+        )()
+        assert server_mod._request_ip(req) == "203.0.113.42"
+
+    def test_uv_metrics_count_4xx_and_5xx_and_escape_prometheus_errors(
+        self, client_with_cache, monkeypatch
+    ):
+        from getbased_uvdata import server as server_mod
+
+        monkeypatch.delenv("GETBASED_UVDATA_BEARER", raising=False)
+        monkeypatch.setenv("MERGE_OPENMETEO", "0")
+        before_total = server_mod._metrics["uv_requests_total"]
+        before_4xx = server_mod._metrics["uv_requests_4xx"]
+        before_5xx = server_mod._metrics["uv_requests_5xx"]
+
+        assert client_with_cache.get("/uv?latitude=10&longitude=0&time=bad").status_code == 400
+        assert server_mod._metrics["uv_requests_total"] == before_total + 1
+        assert server_mod._metrics["uv_requests_4xx"] == before_4xx + 1
+
+        # Simulate unavailable snapshot + multiline/backslash error near char 200
+        server_mod.app.state.cams = type(
+            "EmptyCache",
+            (),
+            {
+                "snapshot": None,
+                "is_stale": True,
+                "last_error": ("A" * 199) + '\\"tail\nsecond-line\r',
+            },
+        )()
+        assert client_with_cache.get("/uv?latitude=10&longitude=0").status_code == 503
+        assert server_mod._metrics["uv_requests_5xx"] == before_5xx + 1
+
+        metrics_resp = client_with_cache.get("/metrics")
+        assert metrics_resp.status_code == 200
+        err_lines = [
+            line
+            for line in metrics_resp.text.splitlines()
+            if line.startswith("getbased_uvdata_last_error{")
+        ]
+        assert len(err_lines) == 1
+        assert "second-line" not in metrics_resp.text  # truncated at 200 before escaping
+        assert err_lines[0].endswith('\\\\"} 1')
+
+        # Multiline within first 200 chars must escape \n on a single line.
+        server_mod.app.state.cams.last_error = 'Line1 "q"\r\nLine2\\end'
+        metrics_resp2 = client_with_cache.get("/metrics")
+        err_lines2 = [
+            line
+            for line in metrics_resp2.text.splitlines()
+            if line.startswith("getbased_uvdata_last_error{")
+        ]
+        assert len(err_lines2) == 1
+        assert (
+            err_lines2[0] == 'getbased_uvdata_last_error{message="Line1 \\"q\\"\\nLine2\\\\end"} 1'
+        )
+
+    def test_cams_only_normalizes_non_utc_offset_to_gmt(self, client_with_cache, monkeypatch):
+        monkeypatch.setenv("GETBASED_UVDATA_BEARER", "tz-secret")
+        r = client_with_cache.post(
+            "/v1/uv",
+            json={"latitude": 5.0, "longitude": 5.0, "time": "2026-05-05T01:00:00+02:00"},
+            headers={"Authorization": "Bearer tz-secret"},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["timezone"] == "GMT"
+        assert body["utc_offset_seconds"] == 0
+        assert body["hourly"]["time"] == ["2026-05-04T23:00"]
+        assert body["daily"]["time"] == ["2026-05-04"]
+
+    def test_nan_grid_cells_do_not_crash_json_serialization(self, client_with_cache, monkeypatch):
+        from getbased_uvdata import server as server_mod
+
+        snap = _fake_snapshot(with_aq=True)
+        snap.ozone_du[0, 0, 1] = np.nan
+        snap.pm2_5[0, 0, 1] = np.nan
+        server_mod.app.state.cams = type(
+            "NanCache", (), {"snapshot": snap, "is_stale": False, "last_error": None}
+        )()
+
+        # Exact finite corner (10.0, 0.0) must NOT be poisoned by adjacent zero-weight NaN corner.
+        corner = snap.lookup(10.0, 0.0, snap.times[0])
+        assert corner["ozoneDU"] == 300.0
+        assert corner["pm25"] == 5.0
+
+        # Midpoint mixes the NaN corner → degrades cleanly to None, valid JSON.
+        monkeypatch.setenv("GETBASED_UVDATA_BEARER", "nan-secret")
+        snap_iso = dt.datetime.fromtimestamp(snap.times[0], tz=dt.UTC).isoformat()
+        r = client_with_cache.post(
+            "/v1/uv",
+            json={"latitude": 5.0, "longitude": 5.0, "time": snap_iso},
+            headers={"Authorization": "Bearer nan-secret"},
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["hourly"]["ozone_du"] == [None]
+        assert body["_fieldSources"]["ozoneDU"] == "unavailable"
+
+        # /spectrum must also survive NaN ozone by falling back to 300 DU without crashing.
+        spec_r = client_with_cache.get(
+            "/spectrum",
+            params={"latitude": 5.0, "longitude": 5.0, "time": snap_iso},
+            headers={"Authorization": "Bearer nan-secret"},
+        )
+        assert spec_r.status_code == 200
+        assert spec_r.json()["atmosphere"]["ozoneDU"] is None
+
+    def test_regional_bbox_longitude_snaps_to_nearest_edge(self):
+        now = float(int(time.time()))
+        snap = GridSnapshot(
+            pulled_at=now,
+            valid_from=now,
+            valid_to=now + 3600,
+            times=np.array([now], dtype=float),
+            lats=np.array([60.0, 40.0], dtype=np.float32),
+            lons=np.array([5.0, 25.0], dtype=np.float32),
+            ozone_du=np.array([[[300.0, 400.0], [300.0, 400.0]]], dtype=np.float32),
+            aod_550=np.array([[[0.1, 0.2], [0.1, 0.2]]], dtype=np.float32),
+        )
+        # 0° is west of [5..25] → must snap to west edge (300 DU), not east edge (400 DU).
+        assert snap.lookup(50.0, 0.0, now)["ozoneDU"] == 300.0
+        # 30° is east of [5..25] → must snap to east edge (400 DU), not west edge (300 DU).
+        assert snap.lookup(50.0, 30.0, now)["ozoneDU"] == 400.0
+
+        # Global 0..359.6 grid still wraps negative longitudes cleanly.
+        global_snap = GridSnapshot(
+            pulled_at=now,
+            valid_from=now,
+            valid_to=now + 3600,
+            times=np.array([now], dtype=float),
+            lats=np.array([60.0, 40.0], dtype=np.float32),
+            lons=np.array([0.0, 180.0, 350.0], dtype=np.float32),
+            ozone_du=np.array([[[250.0, 300.0, 350.0], [250.0, 300.0, 350.0]]], dtype=np.float32),
+            aod_550=np.array([[[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]]], dtype=np.float32),
+        )
+        assert global_snap.lookup(50.0, -10.0, now)["ozoneDU"] == 350.0
+
+    def test_reshape_current_without_clear_sky_and_satellite_cmf_fusion(self):
+        now = 1717243200.0  # 2024-06-01T12:00:00Z
+        snap = GridSnapshot(
+            pulled_at=now,
+            valid_from=now - 3600,
+            valid_to=now + 3600,
+            times=np.array([now - 3600, now], dtype=float),
+            lats=np.array([50.0], dtype=np.float32),
+            lons=np.array([14.0], dtype=np.float32),
+            ozone_du=np.array([[[300.0]], [[310.0]]], dtype=np.float32),
+            aod_550=np.array([[[0.1]], [[0.1]]], dtype=np.float32),
+            uv_index=np.array([[[4.0]], [[6.0]]], dtype=np.float32),
+            uv_index_clear_sky=np.array([[[5.0]], [[8.0]]], dtype=np.float32),
+        )
+        # Missing clear sky + current present must not raise KeyError.
+        minimal = build_response(
+            lat=50.0,
+            lon=14.0,
+            when_iso="2024-06-01T12:00Z",
+            cams_lookup={"ozoneDU": 300.0, "aod": 0.1},
+            openmeteo={
+                "forecast": {
+                    "utc_offset_seconds": 0,
+                    "hourly": {"time": ["2024-06-01T12:00"], "uv_index": [3.0]},
+                    "current": {"time": "2024-06-01T12:00", "uv_index": 3.0},
+                }
+            },
+            cams_pulled_at=now,
+            snapshot_valid_from=now - 3600,
+            snapshot_valid_to=now + 3600,
+        )
+        assert minimal["current"]["uv_index"] == 3.0
+        assert minimal["current"]["uv_index_source"] == "open_meteo_gfs"
+
+        # Satellite CMF fusion: obs/clr = 400/800 = 0.5 applied to CAMS clear sky 8.0 → 4.0.
+        fused = build_response(
+            lat=50.0,
+            lon=14.0,
+            when_iso="2024-06-01T12:00Z",
+            cams_lookup=snap.lookup(50.0, 14.0, now),
+            openmeteo={
+                "forecast": {
+                    "utc_offset_seconds": 0,
+                    "hourly": {
+                        "time": ["2024-06-01T11:00", "2024-06-01T12:00"],
+                        "uv_index": [2.0, 5.0],
+                        "uv_index_clear_sky": [4.0, 7.0],
+                    },
+                    "daily": {
+                        "time": ["2024-06-01"],
+                        "uv_index_max": [5.0],
+                    },
+                    "current": {"time": "2024-06-01T12:00", "uv_index": 5.0},
+                },
+                "satellite": {
+                    "utc_offset_seconds": 0,
+                    "hourly": {
+                        "time": ["2024-06-01T12:00"],
+                        "shortwave_radiation_instant": [400.0],
+                        "shortwave_radiation_clear_sky_instant": [800.0],
+                    },
+                },
+            },
+            cams_pulled_at=now,
+            snapshot_valid_from=now - 3600,
+            snapshot_valid_to=now + 3600,
+            snapshot=snap,
+        )
+        assert fused["hourly"]["uv_index"] == [4.0, 4.0]
+        assert fused["hourly"]["uv_index_source"] == [
+            "cams_uvbed",
+            "cams_uvbedcs+satellite_cmf",
+        ]
+        assert fused["current"]["uv_index"] == 4.0
+        assert fused["current"]["uv_index_source"] == "cams_uvbedcs+satellite_cmf"
+        assert fused["daily"]["uv_index_max"] == [4.0]
+        assert fused["daily"]["uv_index_max_at"] == ["2024-06-01T11:00"]
+
+        # Naive forecast times without utc_offset_seconds must NOT match satellite factors.
+        from getbased_uvdata.reshape import _nearest_satellite_factor
+
+        assert _nearest_satellite_factor("2024-06-01T12:00", None, [(now, 0.5)]) is None
+
+    def test_openmeteo_extreme_dates_and_future_satellite_skip(self):
+        from getbased_uvdata import openmeteo as om_mod
+
+        om_mod._last_good_reset()
+        seen_urls: list[str] = []
+
+        class CaptureClient:
+            async def get(self, url, params=None):
+                seen_urls.append(url)
+
+                class _R:
+                    status_code = 200
+
+                    def json(self):
+                        return {"hourly": {"time": [], "uv_index": []}}
+
+                return _R()
+
+        # Extreme dates must not raise OverflowError.
+        out_min = asyncio.run(
+            om_mod.fetch_openmeteo(
+                50.0, 14.0, when_iso="0001-01-01T00:00:00Z", client=CaptureClient()
+            )
+        )
+        assert "forecast" in out_min
+        out_max = asyncio.run(
+            om_mod.fetch_openmeteo(
+                50.0, 14.0, when_iso="9999-12-31T23:00:00Z", client=CaptureClient()
+            )
+        )
+        assert "forecast" in out_max
+
+        # Future non-live dates should not query the historical satellite archive.
+        seen_urls.clear()
+        om_mod._last_good_reset()
+        future_iso = (dt.datetime.now(dt.UTC) + dt.timedelta(days=5)).isoformat()
+        asyncio.run(om_mod.fetch_openmeteo(50.0, 14.0, when_iso=future_iso, client=CaptureClient()))
+        assert len(seen_urls) == 2
+        assert all("satellite-api" not in u for u in seen_urls)
+
+    def test_spectrum_endpoint_in_range_out_of_range_and_stale_header(
+        self, client_with_cache, monkeypatch
+    ):
+        from getbased_uvdata import server as server_mod
+
+        monkeypatch.delenv("GETBASED_UVDATA_BEARER", raising=False)
+        snap = server_mod.app.state.cams.snapshot
+        snap_iso = dt.datetime.fromtimestamp(snap.times[0], tz=dt.UTC).isoformat()
+
+        r_ok = client_with_cache.get(
+            "/spectrum", params={"latitude": 5.0, "longitude": 5.0, "time": snap_iso}
+        )
+        assert r_ok.status_code == 200
+        body = r_ok.json()
+        assert len(body["wavelengths"]) == len(body["irradiance"])
+        assert "x-cams-stale" not in {k.lower() for k in r_ok.headers}
+
+        old_iso = dt.datetime.fromtimestamp(snap.times[0] - 86400, tz=dt.UTC).isoformat()
+        r_422 = client_with_cache.get(
+            "/spectrum", params={"latitude": 5.0, "longitude": 5.0, "time": old_iso}
+        )
+        assert r_422.status_code == 422
+
+        server_mod.app.state.cams.is_stale = True
+        r_stale = client_with_cache.get(
+            "/spectrum", params={"latitude": 5.0, "longitude": 5.0, "time": snap_iso}
+        )
+        assert r_stale.status_code == 200
+        assert r_stale.headers.get("x-cams-stale") == "1"
+
+    def test_materialize_netcdf_zip_extraction_and_path_traversal_guard(self, tmp_path):
+        import zipfile
+
+        from getbased_uvdata.cams import _materialize_netcdf
+
+        # Normal zip containing two .nc files picks the largest and deletes the zip.
+        zpath = tmp_path / "cams.bin"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr("small.nc", b"\x89HDF" + b"0" * 10)
+            zf.writestr("main.nc", b"\x89HDF" + b"1" * 100)
+        extracted = _materialize_netcdf(zpath, str(tmp_path))
+        assert extracted.name == "main.nc"
+        assert extracted.exists()
+        assert not zpath.exists()
+
+        # Unsafe traversal path in zip is rejected.
+        bad_zip = tmp_path / "bad.bin"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("../escape.nc", b"\x89HDF1234")
+        with pytest.raises(RuntimeError, match="Unsafe member path"):
+            _materialize_netcdf(bad_zip, str(tmp_path))
+
+        # Non-netCDF / non-zip payload raises descriptive RuntimeError.
+        html_file = tmp_path / "error.bin"
+        html_file.write_bytes(b"<html>502 Bad Gateway</html>")
+        with pytest.raises(RuntimeError, match="not a netCDF or zip"):
+            _materialize_netcdf(html_file, str(tmp_path))
+
+    def test_pull_cams_blocking_decodes_uv_as_float32_and_normalizes_axes(
+        self, tmp_path, monkeypatch
+    ):
+        import sys
+        import types
+
+        import xarray as xr
+
+        from getbased_uvdata.cams import _pull_cams_blocking
+
+        # Build a real tiny netCDF4 file with ascending lats, unsorted times,
+        # kg/m² ozone, kg/m³ pm2_5, and float64 uvbed (including an out-of-range fill).
+        nc_fixture = tmp_path / "fixture.nc"
+        t0 = np.datetime64("2026-05-04T00:00:00")
+        t1 = np.datetime64("2026-05-04T01:00:00")
+        ds = xr.Dataset(
+            data_vars={
+                "gtco3": (
+                    ("valid_time", "latitude", "longitude"),
+                    np.full((2, 2, 2), 300.0 * 2.1414e-5, dtype=np.float64),
+                    {"units": "kg m**-2"},
+                ),
+                "aod550": (
+                    ("valid_time", "latitude", "longitude"),
+                    np.full((2, 2, 2), 0.15, dtype=np.float64),
+                ),
+                "uvbed": (
+                    ("valid_time", "latitude", "longitude"),
+                    np.array(
+                        [[[0.1, 2.0], [0.2, -0.5]], [[0.15, 0.25], [0.05, 0.1]]],
+                        dtype=np.float64,
+                    ),
+                ),
+                "uvbedcs": (
+                    ("valid_time", "latitude", "longitude"),
+                    np.full((2, 2, 2), 0.2, dtype=np.float64),
+                ),
+                "pm2p5": (
+                    ("valid_time", "latitude", "longitude"),
+                    np.full((2, 2, 2), 1.2e-8, dtype=np.float64),
+                    {"units": "kg m**-3"},
+                ),
+            },
+            coords={
+                "valid_time": [t1, t0],  # deliberately unsorted
+                "latitude": [40.0, 60.0],  # deliberately ascending
+                "longitude": [5.0, 25.0],
+            },
+        )
+        ds.to_netcdf(nc_fixture, engine="netcdf4")
+        ds.close()
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def retrieve(self, dataset, req, target):
+                import shutil
+
+                shutil.copyfile(nc_fixture, target)
+
+        monkeypatch.setitem(sys.modules, "cdsapi", types.SimpleNamespace(Client=FakeClient))
+        monkeypatch.setenv("CAMS_API_KEY", "test-cams-key-123456")
+
+        snap = _pull_cams_blocking(cache_dir=str(tmp_path))
+        assert snap.ozone_du.dtype == np.float32
+        assert snap.aod_550.dtype == np.float32
+        assert snap.uv_index is not None and snap.uv_index.dtype == np.float32
+        assert snap.uv_index_clear_sky is not None and snap.uv_index_clear_sky.dtype == np.float32
+        assert snap.pm2_5 is not None and snap.pm2_5.dtype == np.float32
+        # Times sorted ascending, lats flipped descending.
+        assert snap.times[0] < snap.times[1]
+        assert snap.lats[0] > snap.lats[1]
+        # Unit conversions applied: ozone ~300 DU, pm2.5 ~12 µg/m³, uvbedcs = 0.2*40 = 8.0 UVI.
+        assert abs(float(snap.ozone_du[0, 0, 0]) - 300.0) < 1e-2
+        assert abs(float(snap.pm2_5[0, 0, 0]) - 12.0) < 1e-3
+        assert abs(float(snap.uv_index_clear_sky[0, 0, 0]) - 8.0) < 1e-4
+        # Out-of-range UVI values (2.0*40=80 > 40 and -0.5*40=-20 < 0) become NaN.
+        assert np.isnan(snap.uv_index[1, 1, 1])  # was t1, lat=40 (now idx 1), lon=25 (idx 1)
+        assert np.isnan(snap.uv_index[1, 0, 1])  # was t1, lat=60 (now idx 0), lon=25 (idx 1)
+
+    def test_active_staging_dir_is_skipped_by_sweep(self, tmp_path):
+        from getbased_uvdata import cams as cams_mod
+
+        active = tmp_path / "cams-stage-live"
+        stale = tmp_path / "cams-stage-orphan"
+        active.mkdir()
+        stale.mkdir()
+        with cams_mod._ACTIVE_STAGING_LOCK:
+            cams_mod._ACTIVE_STAGING_DIRS.add(active.name)
+        try:
+            cams_mod._sweep_stale_staging(str(tmp_path))
+        finally:
+            with cams_mod._ACTIVE_STAGING_LOCK:
+                cams_mod._ACTIVE_STAGING_DIRS.discard(active.name)
+        assert active.exists(), "active in-flight staging dir must not be deleted"
+        assert not stale.exists(), "orphan staging dir must still be swept"
+
+    @pytest.mark.asyncio
+    async def test_refresh_reuses_timed_out_pull_task_without_spawning_duplicate(self, monkeypatch):
+        import threading
+
+        from getbased_uvdata import cams as cams_mod
+
+        release = threading.Event()
+        calls: list[int] = []
+
+        def slow_pull(cache_dir=None):
+            calls.append(1)
+            release.wait(timeout=5.0)
+            return _fake_snapshot()
+
+        monkeypatch.setattr(cams_mod, "_pull_cams_blocking", slow_pull)
+        monkeypatch.setenv("CAMS_PULL_TIMEOUT_SEC", "0.05")
+        cache = CamsCache(cache_dir=None)
+
+        # First refresh times out while thread is still blocked.
+        ok1 = await cache.refresh()
+        assert not ok1
+        assert len(calls) == 1
+        assert cache._pull_task is not None
+
+        # Unblock the in-flight pull, then retry refresh: must reuse the same task.
+        release.set()
+        monkeypatch.setenv("CAMS_PULL_TIMEOUT_SEC", "5")
+        ok2 = await cache.refresh()
+        assert ok2
+        assert len(calls) == 1, (
+            "timed-out pull must be reused rather than spawning a duplicate thread"
+        )
+        assert cache.snapshot is not None
+        assert cache._pull_task is None
+
+    @pytest.mark.asyncio
+    async def test_refresh_abandons_persistently_wedged_pull_after_max_timeouts(self, monkeypatch):
+        import threading
+
+        from getbased_uvdata import cams as cams_mod
+
+        release_wedged = threading.Event()
+        calls: list[int] = []
+
+        def wedged_then_fast(cache_dir=None):
+            attempt = len(calls) + 1
+            calls.append(attempt)
+            if attempt == 1:
+                release_wedged.wait(timeout=5.0)
+            return _fake_snapshot()
+
+        monkeypatch.setattr(cams_mod, "_pull_cams_blocking", wedged_then_fast)
+        monkeypatch.setenv("CAMS_PULL_TIMEOUT_SEC", "0.05")
+        cache = CamsCache(cache_dir=None)
+
+        try:
+            # First timeout reuses the task; second consecutive timeout abandons it.
+            assert not await cache.refresh()
+            assert cache._pull_task is not None
+            assert not await cache.refresh()
+            assert cache._pull_task is None
+            assert len(calls) == 1
+
+            # Next refresh spawns a fresh pull and recovers even while attempt 1 stays blocked.
+            monkeypatch.setenv("CAMS_PULL_TIMEOUT_SEC", "5")
+            assert await cache.refresh()
+            assert len(calls) == 2
+            assert cache.snapshot is not None
+        finally:
+            release_wedged.set()
+
+    @pytest.mark.asyncio
+    async def test_refresh_caps_total_in_flight_pull_threads(self, monkeypatch):
+        import threading
+
+        from getbased_uvdata import cams as cams_mod
+
+        release = threading.Event()
+        calls: list[int] = []
+
+        def always_wedged(cache_dir=None):
+            calls.append(1)
+            release.wait(timeout=5.0)
+            return _fake_snapshot()
+
+        monkeypatch.setattr(cams_mod, "_pull_cams_blocking", always_wedged)
+        monkeypatch.setenv("CAMS_PULL_TIMEOUT_SEC", "0.05")
+        cache = CamsCache(cache_dir=None)
+
+        try:
+            # Exhaust attempt 1 (2 timeouts -> abandoned, thread 1 still running).
+            assert not await cache.refresh()
+            assert not await cache.refresh()
+            # Exhaust attempt 2 (2 timeouts -> abandoned, thread 2 still running).
+            assert not await cache.refresh()
+            assert not await cache.refresh()
+            assert len(calls) == 2
+
+            # Attempt 3 must be refused while both worker threads are still alive.
+            assert not await cache.refresh()
+            assert len(calls) == 2
+            assert "still running" in (cache.last_error or "")
+        finally:
+            release.set()
+
+    def test_boundary_overflow_iso_time_returns_400_and_unhandled_500_is_counted(
+        self, client_with_cache, monkeypatch
+    ):
+        from getbased_uvdata import server as server_mod
+
+        monkeypatch.setenv("GETBASED_UVDATA_BEARER", "edge-secret")
+        auth = {"Authorization": "Bearer edge-secret"}
+
+        # Boundary offset timestamps that overflow year 9999 / year 0001 in UTC must 400, not 500.
+        for bad_ts in ("9999-12-31T23:00:00-01:00", "0001-01-01T00:00:00+01:00"):
+            r = client_with_cache.post(
+                "/v1/uv",
+                json={"latitude": 5.0, "longitude": 5.0, "time": bad_ts},
+                headers=auth,
+            )
+            assert r.status_code == 400
+
+        # Unhandled exception in downstream handler must still record uv_requests_total + 5xx.
+        before_total = server_mod._metrics["uv_requests_total"]
+        before_5xx = server_mod._metrics["uv_requests_5xx"]
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("simulated serialization failure")
+
+        monkeypatch.setattr(server_mod, "build_response", boom)
+        with pytest.raises(RuntimeError, match="simulated serialization failure"):
+            client_with_cache.post(
+                "/v1/uv",
+                json={"latitude": 5.0, "longitude": 5.0},
+                headers=auth,
+            )
+        assert server_mod._metrics["uv_requests_total"] == before_total + 1
+        assert server_mod._metrics["uv_requests_5xx"] == before_5xx + 1

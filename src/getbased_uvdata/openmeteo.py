@@ -169,10 +169,14 @@ async def fetch_openmeteo(
             }
         )
     else:
+        start_date = (
+            target_date - dt.timedelta(days=1) if target_date > dt.date.min else target_date
+        )
+        end_date = target_date + dt.timedelta(days=1) if target_date < dt.date.max else target_date
         fc_params.update(
             {
-                "start_date": (target_date - dt.timedelta(days=1)).isoformat(),
-                "end_date": (target_date + dt.timedelta(days=1)).isoformat(),
+                "start_date": start_date.isoformat(),
+                "end_date": end_date.isoformat(),
             }
         )
     aq_url = "https://air-quality-api.open-meteo.com/v1/air-quality"
@@ -188,10 +192,14 @@ async def fetch_openmeteo(
     if live_request:
         aq_params.update({"current": aq_params["hourly"], "past_days": 2})
     else:
+        start_date = (
+            target_date - dt.timedelta(days=1) if target_date > dt.date.min else target_date
+        )
+        end_date = target_date + dt.timedelta(days=1) if target_date < dt.date.max else target_date
         aq_params.update(
             {
-                "start_date": (target_date - dt.timedelta(days=1)).isoformat(),
-                "end_date": (target_date + dt.timedelta(days=1)).isoformat(),
+                "start_date": start_date.isoformat(),
+                "end_date": end_date.isoformat(),
             }
         )
 
@@ -208,9 +216,10 @@ async def fetch_openmeteo(
         "timezone": "auto",
         "models": "dwd_sis_europe_africa_v4",
     }
+    today_utc = dt.datetime.now(dt.UTC).date()
     if live_request:
         satellite_params.update({"past_days": 1, "forecast_days": 1})
-    elif target_date >= dt.date(2026, 2, 1):
+    elif dt.date(2026, 2, 1) <= target_date <= today_utc:
         satellite_params.update(
             {
                 "start_date": target_date.isoformat(),
@@ -248,24 +257,32 @@ async def fetch_openmeteo(
         satellite_resp = responses[2] if len(responses) > 2 else None
         if fc_resp is not None and fc_resp.status_code == 200:
             try:
-                fresh["forecast"] = fc_resp.json()
+                fc_json = fc_resp.json()
+                if isinstance(fc_json, dict):
+                    fresh["forecast"] = fc_json
             except Exception as e:  # noqa: BLE001
                 logger.warning("Open-Meteo forecast JSON parse failed: %s", type(e).__name__)
         elif fc_resp is not None:
             logger.warning("Open-Meteo forecast non-200: %s", fc_resp.status_code)
         if aq_resp is not None and aq_resp.status_code == 200:
             try:
-                fresh["airQuality"] = aq_resp.json()
+                aq_json = aq_resp.json()
+                if isinstance(aq_json, dict):
+                    fresh["airQuality"] = aq_json
             except Exception as e:  # noqa: BLE001
                 logger.warning("Open-Meteo airQuality JSON parse failed: %s", type(e).__name__)
         if satellite_resp is not None and satellite_resp.status_code == 200:
             try:
                 satellite_json = satellite_resp.json()
-                sat_hourly = satellite_json.get("hourly", {})
-                if any(
-                    isinstance(v, (int, float))
-                    for v in sat_hourly.get("shortwave_radiation_clear_sky_instant", [])
-                ):
+                sat_hourly = (
+                    satellite_json.get("hourly", {}) if isinstance(satellite_json, dict) else {}
+                )
+                clear_vals = (
+                    sat_hourly.get("shortwave_radiation_clear_sky_instant", [])
+                    if isinstance(sat_hourly, dict)
+                    else []
+                )
+                if any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in clear_vals):
                     fresh["satellite"] = satellite_json
             except Exception as e:  # noqa: BLE001
                 logger.warning("Open-Meteo satellite JSON parse failed: %s", type(e).__name__)
@@ -307,13 +324,13 @@ async def fetch_openmeteo(
             logger.info(
                 "Open-Meteo forecast unavailable; serving last-good rounded-coordinate cache",
             )
-            out["forecast"] = cached["forecast"]
+            out["forecast"] = copy.deepcopy(cached["forecast"])
             if "satellite" not in out and "satellite" in cached:
-                out["satellite"] = cached["satellite"]
+                out["satellite"] = copy.deepcopy(cached["satellite"])
             # Only fill airQuality from cache if the live fetch also
             # missed — a fresh AQ response should win.
             if "airQuality" not in out and "airQuality" in cached:
-                out["airQuality"] = cached["airQuality"]
+                out["airQuality"] = copy.deepcopy(cached["airQuality"])
             out["meta"] = {
                 **cached.get("meta", {}),
                 **out.get("meta", {}),

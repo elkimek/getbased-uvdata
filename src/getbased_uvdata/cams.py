@@ -27,6 +27,7 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,12 @@ from pathlib import Path
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# Active staging directory basenames currently in use by an in-flight pull
+# thread. Prevents periodic sweeps during retries from deleting a live
+# directory if a prior pull timed out and is still winding down.
+_ACTIVE_STAGING_LOCK = threading.Lock()
+_ACTIVE_STAGING_DIRS: set[str] = set()
 
 # Staging dir prefix used for CDS retrieve unzip work. Stable so the
 # startup sweep can recognize our orphans without touching unrelated
@@ -154,12 +161,20 @@ class GridSnapshot:
                 )
 
         # ── longitude wrap to the grid's domain ──────────────────────
-        lon_wrapped = lon
+        # Only wrap by ±360° when that brings the point closer to the grid's
+        # longitude span (e.g. a 0..360 global grid queried with -180..180).
+        # Blindly adding/subtracting 360° on a regional bbox would snap an
+        # out-of-box west longitude to the east edge (and vice versa).
         lon_min, lon_max = float(self.lons.min()), float(self.lons.max())
-        if lon < lon_min:
-            lon_wrapped = lon + 360
-        elif lon > lon_max:
-            lon_wrapped = lon - 360
+
+        def _lon_dist(candidate: float) -> float:
+            if candidate < lon_min:
+                return lon_min - candidate
+            if candidate > lon_max:
+                return candidate - lon_max
+            return 0.0
+
+        lon_wrapped = min((lon, lon + 360.0, lon - 360.0), key=_lon_dist)
 
         # ── bilinear over the 2x2 cell containing (lat, lon) ─────────
         # CAMS lats descend (90 → -90), so np.searchsorted on REVERSED
@@ -202,28 +217,30 @@ class GridSnapshot:
         w_lat = max(0.0, min(1.0, w_lat))
         w_lon = max(0.0, min(1.0, w_lon))
 
-        def _bilin(arr: np.ndarray) -> float:
-            v00 = float(arr[ti, li_a, gi_a])
-            v01 = float(arr[ti, li_a, gi_b])
-            v10 = float(arr[ti, li_b, gi_a])
-            v11 = float(arr[ti, li_b, gi_b])
-            return (
-                (1 - w_lat) * (1 - w_lon) * v00
-                + (1 - w_lat) * w_lon * v01
-                + w_lat * (1 - w_lon) * v10
-                + w_lat * w_lon * v11
+        def _bilin(arr: np.ndarray) -> float | None:
+            corners = (
+                ((1.0 - w_lat) * (1.0 - w_lon), float(arr[ti, li_a, gi_a])),
+                ((1.0 - w_lat) * w_lon, float(arr[ti, li_a, gi_b])),
+                (w_lat * (1.0 - w_lon), float(arr[ti, li_b, gi_a])),
+                (w_lat * w_lon, float(arr[ti, li_b, gi_b])),
             )
+            total = 0.0
+            for weight, val in corners:
+                if weight == 0.0:
+                    continue
+                if not np.isfinite(val):
+                    return None
+                total += weight * val
+            return total if np.isfinite(total) else None
 
-        out: dict[str, float | None] = {
+        out: dict[str, float | bool | None] = {
             "ozoneDU": _bilin(self.ozone_du),
             "aod": _bilin(self.aod_550),
         }
         if self.uv_index is not None:
-            value = _bilin(self.uv_index)
-            out["uvIndexCams"] = value if np.isfinite(value) else None
+            out["uvIndexCams"] = _bilin(self.uv_index)
         if self.uv_index_clear_sky is not None:
-            value = _bilin(self.uv_index_clear_sky)
-            out["uvClearSkyCams"] = value if np.isfinite(value) else None
+            out["uvClearSkyCams"] = _bilin(self.uv_index_clear_sky)
         for key, arr in self._aq_arrays():
             if arr is not None:
                 out[key] = _bilin(arr)
@@ -231,20 +248,22 @@ class GridSnapshot:
         out["_camsValidTime"] = float(self.times[ti])
         return out
 
-    def _cell(self, ti: int, li: int, gi: int) -> dict[str, float | None]:
-        out: dict[str, float | None] = {
-            "ozoneDU": float(self.ozone_du[ti, li, gi]),
-            "aod": float(self.aod_550[ti, li, gi]),
+    def _cell(self, ti: int, li: int, gi: int) -> dict[str, float | bool | None]:
+        def _val(arr: np.ndarray) -> float | None:
+            v = float(arr[ti, li, gi])
+            return v if np.isfinite(v) else None
+
+        out: dict[str, float | bool | None] = {
+            "ozoneDU": _val(self.ozone_du),
+            "aod": _val(self.aod_550),
         }
         if self.uv_index is not None:
-            value = float(self.uv_index[ti, li, gi])
-            out["uvIndexCams"] = value if np.isfinite(value) else None
+            out["uvIndexCams"] = _val(self.uv_index)
         if self.uv_index_clear_sky is not None:
-            value = float(self.uv_index_clear_sky[ti, li, gi])
-            out["uvClearSkyCams"] = value if np.isfinite(value) else None
+            out["uvClearSkyCams"] = _val(self.uv_index_clear_sky)
         for key, arr in self._aq_arrays():
             if arr is not None:
-                out[key] = float(arr[ti, li, gi])
+                out[key] = _val(arr)
         return out
 
     def _aq_arrays(self) -> list[tuple[str, np.ndarray | None]]:
@@ -267,6 +286,19 @@ class GridSnapshot:
         return int(np.argmin(np.abs(self.lons - lon)))
 
 
+def _consume_abandoned_pull(task: asyncio.Task[GridSnapshot]) -> None:
+    """Retrieve any exception on an abandoned pull task so asyncio does not
+    emit an unhandled-task-exception warning if the thread fails later."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.debug(
+            "Abandoned CAMS pull eventually failed: %s",
+            _redact_secrets(f"{type(exc).__name__}: {exc}"),
+        )
+
+
 class CamsCache:
     """Holds the latest grid snapshot, refreshed on a background task.
 
@@ -282,10 +314,22 @@ class CamsCache:
     """
 
     SNAPSHOT_FILENAME = "cams-snapshot.npz"
+    # Reuse a timed-out pull task up to this many consecutive timeouts before
+    # abandoning it. Prevents overlapping 500 MB downloads when CDS is merely
+    # slow, while ensuring a permanently wedged socket cannot freeze refreshes
+    # for the lifetime of the process.
+    _MAX_PULL_TASK_TIMEOUTS = 2
+    # Hard cap on total live pull threads (active + abandoned) so repeated
+    # stalls cannot exhaust disk, RAM, or threadpool workers.
+    _MAX_IN_FLIGHT_PULLS = 2
 
     def __init__(self, cache_dir: str | None = None) -> None:
         self._snapshot: GridSnapshot | None = None
         self._lock = asyncio.Lock()
+        self._pull_task: asyncio.Task[GridSnapshot] | None = None
+        self._pull_task_timeouts: int = 0
+        self._in_flight_lock = threading.Lock()
+        self._in_flight_threads: int = 0
         self._last_error: str | None = None
         self._last_pull_attempt: float = 0.0
         # Lifetime counters surfaced on /metrics so monitors can alert
@@ -325,12 +369,42 @@ class CamsCache:
                 # background loop forever (no failures counted, no
                 # retries fired). Default 10 min — covers the worst-case
                 # CDS queue we've seen, well below any operator's idea
-                # of "too slow."
+                # of "too slow." Reuse an in-flight worker task if a prior
+                # attempt timed out so retries never stack concurrent pulls.
                 timeout = float(os.environ.get("CAMS_PULL_TIMEOUT_SEC", "600"))
-                snap = await asyncio.wait_for(
-                    asyncio.to_thread(_pull_cams_blocking, self._cache_dir),
-                    timeout=timeout,
-                )
+                if self._pull_task is None:
+                    with self._in_flight_lock:
+                        if self._in_flight_threads >= self._MAX_IN_FLIGHT_PULLS:
+                            raise RuntimeError(
+                                f"Refusing to start CAMS pull: {self._in_flight_threads} "
+                                "pull threads are still running"
+                            )
+                        self._in_flight_threads += 1
+
+                    def _run_pull() -> GridSnapshot:
+                        try:
+                            return _pull_cams_blocking(self._cache_dir)
+                        finally:
+                            with self._in_flight_lock:
+                                self._in_flight_threads -= 1
+
+                    self._pull_task = asyncio.create_task(asyncio.to_thread(_run_pull))
+                    self._pull_task_timeouts = 0
+                try:
+                    snap = await asyncio.wait_for(asyncio.shield(self._pull_task), timeout=timeout)
+                except TimeoutError:
+                    self._pull_task_timeouts += 1
+                    if self._pull_task_timeouts >= self._MAX_PULL_TASK_TIMEOUTS:
+                        # Abandon a persistently wedged pull so the next retry
+                        # spawns a fresh pull (up to _MAX_IN_FLIGHT_PULLS total).
+                        abandoned = self._pull_task
+                        self._pull_task = None
+                        self._pull_task_timeouts = 0
+                        abandoned.add_done_callback(_consume_abandoned_pull)
+                        abandoned.cancel()
+                    raise
+                self._pull_task = None
+                self._pull_task_timeouts = 0
                 self._snapshot = snap
                 self._last_error = None
                 self.pull_successes += 1
@@ -347,6 +421,9 @@ class CamsCache:
                         logger.warning("Snapshot persist failed: %s", _redact_secrets(str(e)))
                 return True
             except Exception as e:  # noqa: BLE001 — we WANT to keep serving stale on failure
+                if self._pull_task is not None and self._pull_task.done():
+                    self._pull_task = None
+                    self._pull_task_timeouts = 0
                 # Redact secrets BEFORE storing or logging — cdsapi
                 # exception messages can contain a credential-bearing URL.
                 # cdsapi-style errors have a documented history of
@@ -469,6 +546,9 @@ def _sweep_stale_staging(cache_dir: str) -> None:
     for name in entries:
         if not name.startswith(_PULL_STAGING_PREFIX):
             continue
+        with _ACTIVE_STAGING_LOCK:
+            if name in _ACTIVE_STAGING_DIRS:
+                continue
         path = os.path.join(cache_dir, name)
         # No ignore_errors=True — we want exceptions to surface so the
         # except below can log them AND so removed only counts actual
@@ -516,7 +596,7 @@ def _pull_cams_blocking(cache_dir: str | None = None) -> GridSnapshot:
     except ValueError as e:
         raise RuntimeError(f"CAMS_BBOX must be 'N,W,S,E' degrees; got {bbox!r}") from e
 
-    client = cdsapi.Client(url=api_url, key=api_key, quiet=True, verify=True)
+    client = cdsapi.Client(url=api_url, key=api_key, quiet=True, verify=True, timeout=60)
 
     # Forecast leadtime hours: 0..N where N = CAMS_FORECAST_HORIZON_HOURS
     # (default 120, max 120 — CAMS daily 00:00 cycle). Hourly through
@@ -568,242 +648,247 @@ def _pull_cams_blocking(cache_dir: str | None = None) -> GridSnapshot:
     }
 
     with tempfile.TemporaryDirectory(prefix=_PULL_STAGING_PREFIX, dir=cache_dir) as td:
-        out = Path(td) / "cams.bin"
-        client.retrieve(_CAMS_DATASET, request, str(out))
-        # CDS may return a raw .nc OR a zip wrapping one or more .nc
-        # files (depends on dataset config + format param). Detect the
-        # magic bytes and extract before xarray tries to open. Without
-        # this, an `xr.open_dataset(zip)` call fails with the unhelpful
-        # "did not find a match in any of xarray's currently installed
-        # IO backends" error.
-        nc_path = _materialize_netcdf(out, td)
-        # cache=False is essential on the global grid: xarray must not retain
-        # a second decoded copy of each field after we normalize it to
-        # float32 below. Keeping both float64/raw and float32 grids was the
-        # source of the production 1.5 GiB cgroup OOM loop.
-        ds = xr.open_dataset(nc_path, decode_times=True, engine="netcdf4", cache=False)
-        # Variable rename: CDS short names are stable but verbose; map to
-        # our internal keys here so the rest of the code stays clean.
-        var_map = {
-            "gtco3": "ozone_du",  # current CAMS short name (since 2023)
-            "tco3": "ozone_du",  # legacy short name
-            "go3": "ozone_du",  # alternate name some products use
-            "aod550": "aod_550",
-            "aod_550": "aod_550",  # already-correct passthrough
-            "t550aer": "aod_550",
-            "tau_550": "aod_550",  # forecast-product variant
-            "uvbed": "uv_bed",
-            "uv_biologically_effective_dose": "uv_bed",
-            "uvbedcs": "uv_bed_clear_sky",
-            "uv_biologically_effective_dose_clear_sky": "uv_bed_clear_sky",
-            # Air-quality (surface) — CAMS short names are stable for
-            # the AQ fields. Add aliases as Copernicus rotates them.
-            "pm2p5": "pm2_5",
-            "pm2_5": "pm2_5",
-            "pm10": "pm10",
-            "no2": "no2",
-            "so2": "so2",
-            "co": "co",
-            # Surface ozone (tropospheric) shares its short-name with
-            # total-column in some legacy products; the dataset variant
-            # we request keeps them disambiguated. If `go3` already got
-            # routed to ozone_du above, this branch is never hit.
-            "o3": "o3_surface",
-        }
-        renamed = {}
-        for cds_name, our_name in var_map.items():
-            if cds_name in ds and cds_name != our_name:
-                renamed[cds_name] = our_name
-        if renamed:
-            ds = ds.rename(renamed)
+        stage_name = os.path.basename(td)
+        with _ACTIVE_STAGING_LOCK:
+            _ACTIVE_STAGING_DIRS.add(stage_name)
+        try:
+            out = Path(td) / "cams.bin"
+            client.retrieve(_CAMS_DATASET, request, str(out))
+            # CDS may return a raw .nc OR a zip wrapping one or more .nc
+            # files (depends on dataset config + format param). Detect the
+            # magic bytes and extract before xarray tries to open. Without
+            # this, an `xr.open_dataset(zip)` call fails with the unhelpful
+            # "did not find a match in any of xarray's currently installed
+            # IO backends" error.
+            nc_path = _materialize_netcdf(out, td)
+            # cache=False is essential on the global grid: xarray must not retain
+            # a second decoded copy of each field after we normalize it to
+            # float32 below. Keeping both float64/raw and float32 grids was the
+            # source of the production 1.5 GiB cgroup OOM loop.
+            with xr.open_dataset(nc_path, decode_times=True, engine="netcdf4", cache=False) as ds:
+                # Variable rename: CDS short names are stable but verbose; map to
+                # our internal keys here so the rest of the code stays clean.
+                var_map = {
+                    "gtco3": "ozone_du",  # current CAMS short name (since 2023)
+                    "tco3": "ozone_du",  # legacy short name
+                    "go3": "ozone_du",  # alternate name some products use
+                    "aod550": "aod_550",
+                    "aod_550": "aod_550",  # already-correct passthrough
+                    "t550aer": "aod_550",
+                    "tau_550": "aod_550",  # forecast-product variant
+                    "uvbed": "uv_bed",
+                    "uv_biologically_effective_dose": "uv_bed",
+                    "uvbedcs": "uv_bed_clear_sky",
+                    "uv_biologically_effective_dose_clear_sky": "uv_bed_clear_sky",
+                    # Air-quality (surface) — CAMS short names are stable for
+                    # the AQ fields. Add aliases as Copernicus rotates them.
+                    "pm2p5": "pm2_5",
+                    "pm2_5": "pm2_5",
+                    "pm10": "pm10",
+                    "no2": "no2",
+                    "so2": "so2",
+                    "co": "co",
+                    # Surface ozone (tropospheric) shares its short-name with
+                    # total-column in some legacy products; the dataset variant
+                    # we request keeps them disambiguated. If `go3` already got
+                    # routed to ozone_du above, this branch is never hit.
+                    "o3": "o3_surface",
+                }
+                renamed = {}
+                for cds_name, our_name in var_map.items():
+                    if cds_name in ds and cds_name != our_name:
+                        renamed[cds_name] = our_name
+                if renamed:
+                    ds = ds.rename(renamed)
 
-        if "ozone_du" not in ds or "aod_550" not in ds:
-            raise RuntimeError(
-                f"CAMS response missing expected variables. Got: {list(ds.data_vars)}"
-            )
+                if "ozone_du" not in ds or "aod_550" not in ds:
+                    raise RuntimeError(
+                        f"CAMS response missing expected variables. Got: {list(ds.data_vars)}"
+                    )
 
-        # CAMS units are kg/m² for total column ozone — convert to DU.
-        # 1 DU = 2.1414e-5 kg/m² (NIST). So DU = ozone_kgm2 / 2.1414e-5.
-        # If CAMS already returned DU (depends on dataset config) skip.
-        # Squeeze ALL singleton dims (forecast/reference axes that drop
-        # in when `time:'00:00'` is specified once); leaves us with
-        # (T, LAT, LON) regardless of how many wrap dimensions CDS chose
-        # to add. Without this an arbitrary singleton axis breaks the
-        # (T, LAT, LON) assumption downstream.
-        ozone = np.asarray(np.squeeze(ds["ozone_du"].values), dtype=np.float32)
-        if ozone.ndim != 3:
-            raise RuntimeError(
-                f"CAMS ozone_du array has unexpected shape {ozone.shape} after squeeze; expected (T, LAT, LON)"
-            )
-        units = ds["ozone_du"].attrs.get("units", "").lower()
-        if "kg" in units:
-            ozone /= np.float32(2.1414e-5)
+                # CAMS units are kg/m² for total column ozone — convert to DU.
+                # 1 DU = 2.1414e-5 kg/m² (NIST). So DU = ozone_kgm2 / 2.1414e-5.
+                # If CAMS already returned DU (depends on dataset config) skip.
+                # Squeeze ALL singleton dims (forecast/reference axes that drop
+                # in when `time:'00:00'` is specified once); leaves us with
+                # (T, LAT, LON) regardless of how many wrap dimensions CDS chose
+                # to add. Without this an arbitrary singleton axis breaks the
+                # (T, LAT, LON) assumption downstream.
+                ozone = np.asarray(np.squeeze(ds["ozone_du"].values), dtype=np.float32)
+                if ozone.ndim != 3:
+                    raise RuntimeError(
+                        f"CAMS ozone_du array has unexpected shape {ozone.shape} after squeeze; expected (T, LAT, LON)"
+                    )
+                units = ds["ozone_du"].attrs.get("units", "").lower()
+                if "kg" in units:
+                    if not ozone.flags.writeable:
+                        ozone = ozone.copy()
+                    ozone /= np.float32(2.1414e-5)
 
-        aod = np.asarray(np.squeeze(ds["aod_550"].values), dtype=np.float32)
-        if aod.ndim != 3:
-            raise RuntimeError(
-                f"CAMS aod_550 array has unexpected shape {aod.shape} after squeeze; expected (T, LAT, LON)"
-            )
+                aod = np.asarray(np.squeeze(ds["aod_550"].values), dtype=np.float32)
+                if aod.ndim != 3:
+                    raise RuntimeError(
+                        f"CAMS aod_550 array has unexpected shape {aod.shape} after squeeze; expected (T, LAT, LON)"
+                    )
 
-        def _uvi(name: str) -> np.ndarray | None:
-            """Convert CAMS erythemal dose rate (W/m²) to WHO UVI.
+                def _uvi(name: str) -> np.ndarray | None:
+                    """Convert CAMS erythemal dose rate (W/m²) to WHO UVI.
 
-            CAMS names these fields "dose" but documents them as an
-            instantaneous biologically effective dose *rate*. One UVI
-            unit is 0.025 W/m², hence the fixed x40 conversion.
-            """
-            if name not in ds:
-                return None
-            arr = np.squeeze(ds[name].values).astype(float)
-            if arr.ndim != 3:
-                raise RuntimeError(
-                    f"CAMS {name} array has unexpected shape {arr.shape} after squeeze; "
-                    "expected (T, LAT, LON)"
+                    CAMS names these fields "dose" but documents them as an
+                    instantaneous biologically effective dose *rate*. One UVI
+                    unit is 0.025 W/m², hence the fixed x40 conversion.
+                    """
+                    if name not in ds:
+                        return None
+                    arr = np.asarray(np.squeeze(ds[name].values), dtype=np.float32)
+                    if arr.ndim != 3:
+                        raise RuntimeError(
+                            f"CAMS {name} array has unexpected shape {arr.shape} after squeeze; "
+                            "expected (T, LAT, LON)"
+                        )
+                    if not arr.flags.writeable:
+                        arr = arr.copy()
+                    arr *= np.float32(40.0)
+                    # Missing/fill values occasionally decode as huge finite
+                    # numbers. Treat physically impossible UVI as unavailable;
+                    # the merge layer can retain Open-Meteo for those cells.
+                    arr[~np.isfinite(arr)] = np.nan
+                    arr[(arr < 0) | (arr > 40)] = np.nan
+                    return arr
+
+                uv_index = _uvi("uv_bed")
+                uv_index_clear_sky = _uvi("uv_bed_clear_sky")
+
+                # Air-quality fields. CAMS units for these are kg/m³ at the
+                # surface; convert to µg/m³ (1 kg/m³ = 1e9 µg/m³). Missing
+                # variables (older snapshots, partial pulls) stay None — the
+                # consumer skips them gracefully. Unit detection pins to the
+                # expected per-volume form; matching just `"kg"` would also
+                # accept `kg/m²` (column burden) which would silently produce
+                # nonsense if CAMS ever changed its product.
+                _KG_VOLUME_UNITS = ("kg m**-3", "kg/m**3", "kg/m^3", "kg m^-3", "kg.m-3")
+
+                def _aq(name: str) -> np.ndarray | None:
+                    if name not in ds:
+                        return None
+                    arr = np.asarray(np.squeeze(ds[name].values), dtype=np.float32)
+                    if arr.ndim != 3:
+                        return None
+                    units = ds[name].attrs.get("units", "").lower().replace(" ", "")
+                    if any(u.replace(" ", "") in units for u in _KG_VOLUME_UNITS):
+                        if not arr.flags.writeable:
+                            arr = arr.copy()
+                        arr *= np.float32(1e9)
+                    elif "kg" in units:
+                        # Unknown kg-based unit — skip the convert + warn. The
+                        # raw value still flows through; downstream consumers
+                        # can still detect anomalies via range checks.
+                        logger.warning(
+                            "CAMS field %s has unrecognised kg-based unit %r; leaving raw",
+                            name,
+                            units,
+                        )
+                    return arr
+
+                pm2_5 = _aq("pm2_5")
+                pm10 = _aq("pm10")
+                no2 = _aq("no2")
+                so2 = _aq("so2")
+                co = _aq("co")
+                o3_surface = _aq("o3_surface")
+
+                # Time axis: CAMS uses CDS-MAGICS conventions — `valid_time` is
+                # the per-step timestamp we want (= forecast_reference_time +
+                # forecast_period). When a request fixes `time: 00:00` and asks
+                # for N leadtimes, `valid_time` arrives shaped (1, N) instead of
+                # (N,). Flatten to a 1-D array so downstream code can index with
+                # `times[i]` without runtime shape surprises. Also collapse the
+                # corresponding lead dimension on the data variables below.
+                time_var = "valid_time" if "valid_time" in ds else "time"
+                raw_times = ds[time_var].values
+                times = (
+                    np.asarray(raw_times)
+                    .reshape(-1)
+                    .astype("datetime64[s]")
+                    .astype(np.int64)
+                    .astype(float)
                 )
-            arr = arr * 40.0
-            # Missing/fill values occasionally decode as huge finite
-            # numbers. Treat physically impossible UVI as unavailable;
-            # the merge layer can retain Open-Meteo for those cells.
-            arr[~np.isfinite(arr)] = np.nan
-            arr[(arr < 0) | (arr > 40)] = np.nan
-            return arr
+                lats = ds["latitude"].values.astype(np.float32)
+                lons = ds["longitude"].values.astype(np.float32)
 
-        uv_index = _uvi("uv_bed")
-        uv_index_clear_sky = _uvi("uv_bed_clear_sky")
+                # Sort lats descending (CAMS convention) so np.argmin behaves.
+                # The same flip must reach every (T, LAT, LON) data array — UV
+                # drivers AND AQ fields — otherwise their index math diverges.
+                if lats[0] < lats[-1]:
+                    lats = lats[::-1]
+                    ozone = ozone[:, ::-1, :]
+                    aod = aod[:, ::-1, :]
+                    if uv_index is not None:
+                        uv_index = uv_index[:, ::-1, :]
+                    if uv_index_clear_sky is not None:
+                        uv_index_clear_sky = uv_index_clear_sky[:, ::-1, :]
+                    if pm2_5 is not None:
+                        pm2_5 = pm2_5[:, ::-1, :]
+                    if pm10 is not None:
+                        pm10 = pm10[:, ::-1, :]
+                    if no2 is not None:
+                        no2 = no2[:, ::-1, :]
+                    if so2 is not None:
+                        so2 = so2[:, ::-1, :]
+                    if co is not None:
+                        co = co[:, ::-1, :]
+                    if o3_surface is not None:
+                        o3_surface = o3_surface[:, ::-1, :]
 
-        # Air-quality fields. CAMS units for these are kg/m³ at the
-        # surface; convert to µg/m³ (1 kg/m³ = 1e9 µg/m³). Missing
-        # variables (older snapshots, partial pulls) stay None — the
-        # consumer skips them gracefully. Unit detection pins to the
-        # expected per-volume form; matching just `"kg"` would also
-        # accept `kg/m²` (column burden) which would silently produce
-        # nonsense if CAMS ever changed its product.
-        _KG_VOLUME_UNITS = ("kg m**-3", "kg/m**3", "kg/m^3", "kg m^-3", "kg.m-3")
+                # Sort the time axis ascending so np.searchsorted in lookup() is
+                # sound. With mixed 1h/3h leadtimes (cams.py request shape),
+                # CAMS happens to return them in order today, but xarray's
+                # coordinate handling isn't a contract we should rely on — a
+                # silently-unsorted axis would corrupt every per-hour lookup
+                # with no error surfacing.
+                if not np.all(np.diff(times) >= 0):
+                    order = np.argsort(times)
+                    times = times[order]
+                    ozone = ozone[order, :, :]
+                    aod = aod[order, :, :]
+                    if uv_index is not None:
+                        uv_index = uv_index[order, :, :]
+                    if uv_index_clear_sky is not None:
+                        uv_index_clear_sky = uv_index_clear_sky[order, :, :]
+                    if pm2_5 is not None:
+                        pm2_5 = pm2_5[order, :, :]
+                    if pm10 is not None:
+                        pm10 = pm10[order, :, :]
+                    if no2 is not None:
+                        no2 = no2[order, :, :]
+                    if so2 is not None:
+                        so2 = so2[order, :, :]
+                    if co is not None:
+                        co = co[order, :, :]
+                    if o3_surface is not None:
+                        o3_surface = o3_surface[order, :, :]
 
-        def _aq(name: str) -> np.ndarray | None:
-            if name not in ds:
-                return None
-            arr = np.asarray(np.squeeze(ds[name].values), dtype=np.float32)
-            if arr.ndim != 3:
-                return None
-            units = ds[name].attrs.get("units", "").lower().replace(" ", "")
-            if any(u.replace(" ", "") in units for u in _KG_VOLUME_UNITS):
-                arr *= np.float32(1e9)
-            elif "kg" in units:
-                # Unknown kg-based unit — skip the convert + warn. The
-                # raw value still flows through; downstream consumers
-                # can still detect anomalies via range checks.
-                logger.warning(
-                    "CAMS field %s has unrecognised kg-based unit %r; leaving raw",
-                    name,
-                    units,
+                return GridSnapshot(
+                    pulled_at=time.time(),
+                    valid_from=float(times[0]),
+                    valid_to=float(times[-1]),
+                    times=times,
+                    lats=lats,
+                    lons=lons,
+                    ozone_du=ozone,
+                    aod_550=aod,
+                    uv_index=uv_index,
+                    uv_index_clear_sky=uv_index_clear_sky,
+                    pm2_5=pm2_5,
+                    pm10=pm10,
+                    no2=no2,
+                    so2=so2,
+                    co=co,
+                    o3_surface=o3_surface,
                 )
-            return arr
-
-        pm2_5 = _aq("pm2_5")
-        pm10 = _aq("pm10")
-        no2 = _aq("no2")
-        so2 = _aq("so2")
-        co = _aq("co")
-        o3_surface = _aq("o3_surface")
-
-        # Time axis: CAMS uses CDS-MAGICS conventions — `valid_time` is
-        # the per-step timestamp we want (= forecast_reference_time +
-        # forecast_period). When a request fixes `time: 00:00` and asks
-        # for N leadtimes, `valid_time` arrives shaped (1, N) instead of
-        # (N,). Flatten to a 1-D array so downstream code can index with
-        # `times[i]` without runtime shape surprises. Also collapse the
-        # corresponding lead dimension on the data variables below.
-        time_var = "valid_time" if "valid_time" in ds else "time"
-        raw_times = ds[time_var].values
-        times = (
-            np.asarray(raw_times).reshape(-1).astype("datetime64[s]").astype(np.int64).astype(float)
-        )
-        lats = ds["latitude"].values.astype(np.float32)
-        lons = ds["longitude"].values.astype(np.float32)
-
-        # Sort lats descending (CAMS convention) so np.argmin behaves.
-        # The same flip must reach every (T, LAT, LON) data array — UV
-        # drivers AND AQ fields — otherwise their index math diverges.
-        if lats[0] < lats[-1]:
-            lats = lats[::-1]
-            ozone = ozone[:, ::-1, :]
-            aod = aod[:, ::-1, :]
-            if uv_index is not None:
-                uv_index = uv_index[:, ::-1, :]
-            if uv_index_clear_sky is not None:
-                uv_index_clear_sky = uv_index_clear_sky[:, ::-1, :]
-            if pm2_5 is not None:
-                pm2_5 = pm2_5[:, ::-1, :]
-            if pm10 is not None:
-                pm10 = pm10[:, ::-1, :]
-            if no2 is not None:
-                no2 = no2[:, ::-1, :]
-            if so2 is not None:
-                so2 = so2[:, ::-1, :]
-            if co is not None:
-                co = co[:, ::-1, :]
-            if o3_surface is not None:
-                o3_surface = o3_surface[:, ::-1, :]
-
-        # Sort the time axis ascending so np.searchsorted in lookup() is
-        # sound. With mixed 1h/3h leadtimes (cams.py request shape),
-        # CAMS happens to return them in order today, but xarray's
-        # coordinate handling isn't a contract we should rely on — a
-        # silently-unsorted axis would corrupt every per-hour lookup
-        # with no error surfacing.
-        if not np.all(np.diff(times) >= 0):
-            order = np.argsort(times)
-            times = times[order]
-            ozone = ozone[order, :, :]
-            aod = aod[order, :, :]
-            if uv_index is not None:
-                uv_index = uv_index[order, :, :]
-            if uv_index_clear_sky is not None:
-                uv_index_clear_sky = uv_index_clear_sky[order, :, :]
-            if pm2_5 is not None:
-                pm2_5 = pm2_5[order, :, :]
-            if pm10 is not None:
-                pm10 = pm10[order, :, :]
-            if no2 is not None:
-                no2 = no2[order, :, :]
-            if so2 is not None:
-                so2 = so2[order, :, :]
-            if co is not None:
-                co = co[order, :, :]
-            if o3_surface is not None:
-                o3_surface = o3_surface[order, :, :]
-
-        snapshot = GridSnapshot(
-            pulled_at=time.time(),
-            valid_from=float(times[0]),
-            valid_to=float(times[-1]),
-            times=times,
-            lats=lats,
-            lons=lons,
-            ozone_du=ozone,
-            aod_550=aod,
-            uv_index=uv_index,
-            uv_index_clear_sky=uv_index_clear_sky,
-            pm2_5=pm2_5,
-            pm10=pm10,
-            no2=no2,
-            so2=so2,
-            co=co,
-            o3_surface=o3_surface,
-        )
-        # Close the netCDF handle before the staging directory is removed and
-        # before the old in-memory snapshot can overlap the new one any longer
-        # than necessary.
-        ds.close()
-        return snapshot
-
-
-def _today_utc_iso() -> str:
-    """UTC date string for the CDS request 'date' field."""
-    import datetime as dt
-
-    return dt.datetime.now(dt.UTC).strftime("%Y-%m-%d")
+        finally:
+            with _ACTIVE_STAGING_LOCK:
+                _ACTIVE_STAGING_DIRS.discard(stage_name)
 
 
 def _yesterday_utc_iso() -> str:
@@ -831,8 +916,10 @@ def _materialize_netcdf(downloaded: Path, work_dir: str) -> Path:
     """
     import zipfile
 
-    head = downloaded.read_bytes()[:4]
+    with downloaded.open("rb") as f:
+        head = f.read(4)
     if head[:4] == b"PK\x03\x04":
+        work_root = Path(work_dir).resolve()
         with zipfile.ZipFile(downloaded) as zf:
             nc_members = [n for n in zf.namelist() if n.lower().endswith(".nc")]
             if not nc_members:
@@ -844,7 +931,12 @@ def _materialize_netcdf(downloaded: Path, work_dir: str) -> Path:
                 nc_members,
                 key=lambda n: zf.getinfo(n).file_size,
             )
-            zf.extract(target, work_dir)
+            member_path = Path(target)
+            if member_path.is_absolute() or ".." in member_path.parts:
+                raise RuntimeError(f"Unsafe member path in CAMS zip: {target!r}")
+            extracted = Path(zf.extract(target, work_dir)).resolve()
+            if not extracted.is_relative_to(work_root):
+                raise RuntimeError(f"Extracted CAMS member escapes staging dir: {target!r}")
             # Drop the zip the moment its contents are extracted. Holding
             # zip + extracted netCDF + old snapshot simultaneously is what
             # blew the host disk past the 20 GB cap twice in 24 h
@@ -855,16 +947,18 @@ def _materialize_netcdf(downloaded: Path, work_dir: str) -> Path:
                 downloaded.unlink()
             except OSError:
                 logger.warning("Failed to delete extracted zip %s", downloaded)
-            return Path(work_dir) / target
+            return extracted
     if head[:4] in (b"\x89HDF", b"CDF\x01", b"CDF\x02"):
         return downloaded
     # Anything else: peek at the first few bytes to surface a useful
     # error. If CDS returned an HTML/JSON error page, we want the
     # message visible in the logs rather than xarray's generic
     # "no IO backend" failure.
+    with downloaded.open("rb") as f:
+        preview = f.read(512)
     raise RuntimeError(
         f"Downloaded CAMS file is not a netCDF or zip. First bytes: {head!r}. "
-        f"Full content (truncated): {downloaded.read_bytes()[:512]!r}"
+        f"Full content (truncated): {preview!r}"
     )
 
 

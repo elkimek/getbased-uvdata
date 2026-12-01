@@ -156,13 +156,18 @@ def build_response(
         # UVI and silently bypass CAMS for requests near wall-clock now.
         current = dict(out.get("current", {}))
         current_time = current.get("time")
-        if current_time and hourly.get("uv_index"):
+        fused_hourly_uvi = hourly.get("uv_index")
+        fused_hourly_sources = hourly.get("uv_index_source")
+        fused_hourly_clear = hourly.get("uv_index_clear_sky")
+        if current_time and fused_hourly_uvi and fused_hourly_sources:
             current_idx = _nearest_time_index(times, current_time, fc_offset_s)
-            if current_idx >= 0:
+            if 0 <= current_idx < len(fused_hourly_uvi):
                 current["uv_index_open_meteo"] = current.get("uv_index")
-                current["uv_index"] = hourly["uv_index"][current_idx]
-                current["uv_index_clear_sky"] = hourly["uv_index_clear_sky"][current_idx]
-                current["uv_index_source"] = hourly["uv_index_source"][current_idx]
+                current["uv_index"] = fused_hourly_uvi[current_idx]
+                if fused_hourly_clear and current_idx < len(fused_hourly_clear):
+                    current["uv_index_clear_sky"] = fused_hourly_clear[current_idx]
+                if current_idx < len(fused_hourly_sources):
+                    current["uv_index_source"] = fused_hourly_sources[current_idx]
                 out["current"] = current
 
         _replace_daily_uv_peak(out, hourly)
@@ -173,12 +178,23 @@ def build_response(
     else:
         # CAMS-only path — synthesise a minimal Open-Meteo-shaped
         # envelope so the browser's parser doesn't need a special case.
-        # Single hour at `when`; the browser hour-bucket scanner snaps
-        # to it for any nearby request.
-        ts_iso = when.replace(microsecond=0, tzinfo=None).isoformat(timespec="minutes")
+        # Single hour at `when`; convert timezone-aware inputs to UTC so
+        # `hourly.time` and `daily.time` actually match `timezone: GMT`.
+        if when.tzinfo is not None:
+            try:
+                when_utc = when.astimezone(_dt.UTC).replace(tzinfo=None)
+            except OverflowError:
+                when_utc = _dt.datetime.now(_dt.UTC).replace(tzinfo=None)
+        else:
+            when_utc = when
+        ts_iso = when_utc.replace(microsecond=0).isoformat(timespec="minutes")
         cams_time_usable = cams_lookup.get("_camsTimeInRange", True) is not False
         cams_uvi = _finite(cams_lookup.get("uvIndexCams")) if cams_time_usable else None
         cams_clear = _finite(cams_lookup.get("uvClearSkyCams")) if cams_time_usable else None
+        cams_ozone = _finite(cams_lookup.get("ozoneDU")) if cams_time_usable else None
+        cams_aod = _finite(cams_lookup.get("aod")) if cams_time_usable else None
+        cams_pm25 = _finite(cams_lookup.get("pm25")) if cams_time_usable else None
+        cams_pm10 = _finite(cams_lookup.get("pm10")) if cams_time_usable else None
         out = {
             "latitude": lat,
             "longitude": lon,
@@ -193,21 +209,13 @@ def build_response(
                 "uv_index_source": ["cams_uvbed" if cams_uvi is not None else "unavailable"],
                 "cloud_cover": [None],
                 "temperature_2m": [None],
-                "ozone_du": [cams_lookup.get("ozoneDU") if cams_time_usable else None],
-                "aod": [cams_lookup.get("aod") if cams_time_usable else None],
-                **(
-                    {"pm2_5": [cams_lookup.get("pm25")]}
-                    if cams_time_usable and cams_lookup.get("pm25") is not None
-                    else {}
-                ),
-                **(
-                    {"pm10": [cams_lookup.get("pm10")]}
-                    if cams_time_usable and cams_lookup.get("pm10") is not None
-                    else {}
-                ),
+                "ozone_du": [cams_ozone],
+                "aod": [cams_aod],
+                **({"pm2_5": [cams_pm25]} if cams_pm25 is not None else {}),
+                **({"pm10": [cams_pm10]} if cams_pm10 is not None else {}),
             },
             "daily": {
-                "time": [when.date().isoformat()],
+                "time": [when_utc.date().isoformat()],
                 "sunrise": [None],
                 "sunset": [None],
                 "uv_index_max": [None],
@@ -231,22 +239,27 @@ def build_response(
     }
     if openmeteo:
         out["_openMeteoMeta"] = dict(openmeteo.get("meta") or {})
-    requested_source = _requested_uv_source(out, when_iso)
+    has_om_forecast = bool(openmeteo and "forecast" in openmeteo)
+    requested_source = _requested_uv_source(out, when_iso, has_openmeteo=has_om_forecast)
     out["_fieldSources"] = {
         "uvIndex": requested_source,
         "uvClearSky": (
             "cams_uvbedcs"
             if requested_time_in_range and _finite(cams_lookup.get("uvClearSkyCams")) is not None
-            else ("open_meteo_gfs" if openmeteo and "forecast" in openmeteo else "unavailable")
+            else ("open_meteo_gfs" if has_om_forecast else "unavailable")
         ),
-        "ozoneDU": "cams_global_forecast" if requested_time_in_range else "unavailable",
-        "aod": "cams_global_forecast" if requested_time_in_range else "unavailable",
-        "cloudCover": "open_meteo_best_match"
-        if openmeteo and "forecast" in openmeteo
-        else "unavailable",
-        "temperature": "open_meteo_best_match"
-        if openmeteo and "forecast" in openmeteo
-        else "unavailable",
+        "ozoneDU": (
+            "cams_global_forecast"
+            if requested_time_in_range and _finite(cams_lookup.get("ozoneDU")) is not None
+            else "unavailable"
+        ),
+        "aod": (
+            "cams_global_forecast"
+            if requested_time_in_range and _finite(cams_lookup.get("aod")) is not None
+            else "unavailable"
+        ),
+        "cloudCover": "open_meteo_best_match" if has_om_forecast else "unavailable",
+        "temperature": "open_meteo_best_match" if has_om_forecast else "unavailable",
     }
     return out
 
@@ -296,7 +309,7 @@ def _nearest_satellite_factor(
     provider_offset_s: float | None,
     factors: list[tuple[float, float]],
 ) -> float | None:
-    target = _open_meteo_time_to_epoch(provider_time, provider_offset_s or 0)
+    target = _open_meteo_time_to_epoch(provider_time, provider_offset_s)
     if target is None or not factors:
         return None
     epoch, factor = min(factors, key=lambda item: abs(item[0] - target))
@@ -328,9 +341,10 @@ def _replace_daily_uv_peak(out: dict[str, Any], hourly: dict[str, Any]) -> None:
             peak_times.append(times[peak_i])
             peak_sources.append(sources[peak_i] if peak_i < len(sources) else "unknown")
         else:
-            peaks.append(_finite(prior[day_index] if day_index < len(prior) else None))
+            prior_peak = _finite(prior[day_index] if day_index < len(prior) else None)
+            peaks.append(prior_peak)
             peak_times.append(None)
-            peak_sources.append("open_meteo_gfs")
+            peak_sources.append("open_meteo_gfs" if prior_peak is not None else "unavailable")
     if prior:
         daily["uv_index_max_open_meteo"] = prior
     daily["uv_index_max"] = peaks
@@ -339,7 +353,9 @@ def _replace_daily_uv_peak(out: dict[str, Any], hourly: dict[str, Any]) -> None:
     out["daily"] = daily
 
 
-def _requested_uv_source(out: dict[str, Any], when_iso: str | None) -> str:
+def _requested_uv_source(
+    out: dict[str, Any], when_iso: str | None, *, has_openmeteo: bool = False
+) -> str:
     hourly = out.get("hourly", {})
     times = hourly.get("time", [])
     sources = hourly.get("uv_index_source", [])
@@ -360,7 +376,9 @@ def _requested_uv_source(out: dict[str, Any], when_iso: str | None) -> str:
                 best, delta = i, abs(epoch - target_epoch)
         if 0 <= best < len(sources):
             return str(sources[best])
-    return "cams_uvbed" if out.get("_camsMeta", {}).get("directUv") else "open_meteo_gfs"
+    if out.get("_camsMeta", {}).get("directUv"):
+        return "cams_uvbed"
+    return "open_meteo_gfs" if has_openmeteo else "unavailable"
 
 
 def _parse_iso(s: str | None) -> _dt.datetime:
@@ -372,7 +390,7 @@ def _parse_iso(s: str | None) -> _dt.datetime:
         return _dt.datetime.now(_dt.UTC).replace(tzinfo=None)
 
 
-def _open_meteo_time_to_epoch(t_str: str, utc_offset_s: float) -> float | None:
+def _open_meteo_time_to_epoch(t_str: str, utc_offset_s: float | None) -> float | None:
     """Open-Meteo with `timezone=auto` returns naive local-clock strings
     like '2024-06-01T13:00'. Multiply through utc_offset_seconds to get
     real UTC epoch — matches js/sun-uvdata.js's nearestHourIndex math
@@ -385,5 +403,7 @@ def _open_meteo_time_to_epoch(t_str: str, utc_offset_s: float) -> float | None:
         return None
     if d.tzinfo is not None:
         return d.timestamp()
+    if utc_offset_s is None:
+        return None
     # Naive local-clock string; subtract utc_offset to get UTC epoch.
     return d.replace(tzinfo=_dt.UTC).timestamp() - utc_offset_s

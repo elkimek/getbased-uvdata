@@ -28,6 +28,7 @@ def check_bearer(request: Request) -> None:
     if not header.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Bearer token required")
     presented = header[7:].strip()
-    # Constant-time compare so timing differences don't leak the token.
-    if not hmac.compare_digest(presented, expected):
+    # Constant-time compare on UTF-8 bytes so timing differences don't leak the
+    # token and non-ASCII header bytes don't raise TypeError in compare_digest.
+    if not hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid bearer token")

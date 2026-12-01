@@ -14,7 +14,7 @@ Initial response within ~3 business days. Coordinated disclosure preferred; the 
 This repository is the **CAMS-fed UV/atmosphere relay** that backs the Light & Sun module of [getbased.health](https://getbased.health). Inside scope:
 
 - Authentication / bearer handling
-- Input validation on `/uv`, `/spectrum`, `/healthz`, `/metrics`
+- Input validation on `/uv`, `POST /v1/uv`, `/spectrum`, `/healthz`, `/metrics`
 - Path traversal / file-handling on `CAMS_CACHE_DIR`
 - Credential leakage via logs / response bodies / response headers
 - Snapshot deserialisation safety (npz)

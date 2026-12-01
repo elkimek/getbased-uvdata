@@ -83,7 +83,7 @@ Liveness probe (no bearer required). Minimal info — detailed pull state lives 
 ```json
 {
   "ok": true,
-  "version": "0.1.0",
+  "version": "0.1.8",
   "auth": "bearer",
   "cams": {
     "pulled_at": 1714680000.0,
@@ -143,7 +143,7 @@ Browsers can ingest the spectrum directly through their existing channel-action-
 Prometheus-compatible plain-text exposition (bearer required):
 
 ```
-getbased_uvdata_info{version="0.1.0"} 1
+getbased_uvdata_info{version="0.1.8"} 1
 getbased_uvdata_uv_requests_total 142
 getbased_uvdata_uv_requests_2xx 140
 getbased_uvdata_uv_requests_4xx 2
@@ -174,7 +174,7 @@ getbased-uvdata doctor   # one-shot env validation + live CAMS pull + sample loo
 
 Sample output:
 ```
-getbased-uvdata doctor v0.1.0
+getbased-uvdata doctor v0.1.8
 ============================================================
 [ OK ] CAMS_API_KEY set
 [ OK ] GETBASED_UVDATA_BEARER set
@@ -213,7 +213,7 @@ Attempting a live CAMS pull (30 s - 5 min depending on CDS queue)...
 
 ```bash
 pip install -e ".[dev]"
-pytest                    # 32 tests, ~1 s
+pytest                    # fast unit & endpoint suite (~1 s)
 ruff check src tests      # lint
 ```
 
