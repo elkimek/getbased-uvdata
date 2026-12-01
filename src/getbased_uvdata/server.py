@@ -228,7 +228,12 @@ async def security_and_rate_limit(request: Request, call_next):
             if is_uv_route:
                 _record_uv_metrics(response.status_code, _time.monotonic() - started)
             return response
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception:
+        if is_uv_route:
+            _record_uv_metrics(500, _time.monotonic() - started)
+        raise
     if is_uv_route:
         _record_uv_metrics(response.status_code, _time.monotonic() - started)
     for header_name, header_value in _SECURITY_HEADERS.items():
@@ -599,14 +604,13 @@ def _iso_to_epoch(iso: str) -> float:
 
     try:
         d = dt.datetime.fromisoformat(iso)
-    except (ValueError, TypeError) as e:
+        d = d.replace(tzinfo=dt.UTC) if d.tzinfo is None else d.astimezone(dt.UTC)
+        return d.timestamp()
+    except (ValueError, TypeError, OverflowError) as e:
         raise HTTPException(
             status_code=400,
             detail="Invalid ISO-8601 time",
         ) from e
-    if d.tzinfo is None:
-        d = d.replace(tzinfo=dt.UTC)
-    return d.timestamp()
 
 
 def main() -> None:

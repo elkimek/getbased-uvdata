@@ -180,9 +180,13 @@ def build_response(
         # envelope so the browser's parser doesn't need a special case.
         # Single hour at `when`; convert timezone-aware inputs to UTC so
         # `hourly.time` and `daily.time` actually match `timezone: GMT`.
-        when_utc = (
-            when.astimezone(_dt.UTC).replace(tzinfo=None) if when.tzinfo is not None else when
-        )
+        if when.tzinfo is not None:
+            try:
+                when_utc = when.astimezone(_dt.UTC).replace(tzinfo=None)
+            except OverflowError:
+                when_utc = _dt.datetime.now(_dt.UTC).replace(tzinfo=None)
+        else:
+            when_utc = when
         ts_iso = when_utc.replace(microsecond=0).isoformat(timespec="minutes")
         cams_time_usable = cams_lookup.get("_camsTimeInRange", True) is not False
         cams_uvi = _finite(cams_lookup.get("uvIndexCams")) if cams_time_usable else None

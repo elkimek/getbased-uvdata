@@ -1760,3 +1760,37 @@ class TestAuditHardening:
             assert cache.snapshot is not None
         finally:
             release_wedged.set()
+
+    def test_boundary_overflow_iso_time_returns_400_and_unhandled_500_is_counted(
+        self, client_with_cache, monkeypatch
+    ):
+        from getbased_uvdata import server as server_mod
+
+        monkeypatch.setenv("GETBASED_UVDATA_BEARER", "edge-secret")
+        auth = {"Authorization": "Bearer edge-secret"}
+
+        # Boundary offset timestamps that overflow year 9999 / year 0001 in UTC must 400, not 500.
+        for bad_ts in ("9999-12-31T23:00:00-01:00", "0001-01-01T00:00:00+01:00"):
+            r = client_with_cache.post(
+                "/v1/uv",
+                json={"latitude": 5.0, "longitude": 5.0, "time": bad_ts},
+                headers=auth,
+            )
+            assert r.status_code == 400
+
+        # Unhandled exception in downstream handler must still record uv_requests_total + 5xx.
+        before_total = server_mod._metrics["uv_requests_total"]
+        before_5xx = server_mod._metrics["uv_requests_5xx"]
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("simulated serialization failure")
+
+        monkeypatch.setattr(server_mod, "build_response", boom)
+        with pytest.raises(RuntimeError, match="simulated serialization failure"):
+            client_with_cache.post(
+                "/v1/uv",
+                json={"latitude": 5.0, "longitude": 5.0},
+                headers=auth,
+            )
+        assert server_mod._metrics["uv_requests_total"] == before_total + 1
+        assert server_mod._metrics["uv_requests_5xx"] == before_5xx + 1
